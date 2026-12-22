@@ -1,0 +1,22 @@
+[Unit]
+Description=Deskflow stuck modifier watchdog
+Documentation=file:%h/.local/share/deskflow-stuck/watch.log
+# X 未就绪时启动会失败，由 Restart 重试；因此关闭普通服务的启动频率限制
+StartLimitIntervalSec=0
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/deskflow-stuck-watch --hold-seconds 10 --doctor-interval 10
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%t/gdm/Xauthority
+Environment=XDG_RUNTIME_DIR=%t
+Nice=5
+Restart=always
+RestartSec=5
+# 日志本身由脚本写入 ~/.local/share/deskflow-stuck/watch.log
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

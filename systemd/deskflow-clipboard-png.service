@@ -1,0 +1,18 @@
+[Unit]
+Description=Deskflow clipboard image/png bridge (X11)
+Documentation=https://github.com/deskflow/deskflow
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/deskflow-clipboard-png
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%t/gdm/Xauthority
+Environment=XDG_RUNTIME_DIR=%t
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=default.target

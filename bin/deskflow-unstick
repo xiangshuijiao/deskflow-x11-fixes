@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+deskflow-unstick — 强制释放被 Deskflow 卡住的修饰键
+
+背景
+----
+Deskflow 客户端通过 XTest 扩展向 X server 注入按键事件。当服务端（Windows）
+漏发、重排或延迟 key-up 时，X server 会一直认为某个修饰键处于按下状态，
+表现为 Ctrl / Shift / Alt / Super "锁死"。
+
+XTest 注入的按键状态保存在 X server 中，与 Deskflow 进程生命周期无关，
+所以重启 Deskflow 客户端并不能清除它；而重启服务端会触发客户端
+leaveSecondary() -> fakeAllKeysUp()，因此能恢复。
+
+本脚本直接向 X server 发送 key-release 事件，强制清除该状态。
+
+用法
+----
+  deskflow-unstick              释放所有卡住的修饰键
+  deskflow-unstick --all        释放当前按下的所有键
+  deskflow-unstick --check      只检测不释放（退出码 1 表示存在卡键）
+  deskflow-unstick --quiet      静默模式
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import os
+import sys
+import time
+
+MODIFIER_KEYSYMS = (
+    "Control_L",
+    "Control_R",
+    "Shift_L",
+    "Shift_R",
+    "Alt_L",
+    "Alt_R",
+    "Super_L",
+    "Super_R",
+    "Meta_L",
+    "Meta_R",
+    "ISO_Level3_Shift",
+    "ISO_Level5_Shift",
+    "Mode_switch",
+)
+
+LABELS = {
+    "Control_L": "Ctrl",
+    "Control_R": "RCtrl",
+    "Shift_L": "Shift",
+    "Shift_R": "RShift",
+    "Alt_L": "Alt",
+    "Alt_R": "RAlt",
+    "Super_L": "Super",
+    "Super_R": "RSuper",
+    "Meta_L": "Meta",
+    "Meta_R": "RMeta",
+    "ISO_Level3_Shift": "AltGr",
+    "ISO_Level5_Shift": "Lv5",
+    "Mode_switch": "ModeSwitch",
+}
+
+LOG_PATH = os.path.expanduser("~/.local/share/deskflow-unstick.log")
+LOG_MAX_BYTES = 512 * 1024
+
+
+def log(msg):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+class X(object):
+    def __init__(self):
+        self.x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        self.xtst = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+        x11 = self.x11
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        x11.XQueryKeymap.restype = ctypes.c_int
+        x11.XStringToKeysym.restype = ctypes.c_ulong
+        x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToString.restype = ctypes.c_char_p
+        x11.XKeysymToString.argtypes = [ctypes.c_ulong]
+        x11.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        x11.XkbKeycodeToKeysym.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ubyte,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self.xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+
+        self.dpy = x11.XOpenDisplay(None)
+        if not self.dpy and not os.environ.get("DISPLAY"):
+            os.environ["DISPLAY"] = ":0"
+            self.dpy = x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError(
+                "cannot open X display (DISPLAY=%r)" % os.environ.get("DISPLAY")
+            )
+
+    def keymap(self):
+        buf = ctypes.create_string_buffer(32)
+        self.x11.XQueryKeymap(self.dpy, buf)
+        down = set()
+        for i in range(32):
+            b = buf.raw[i]
+            if not b:
+                continue
+            for j in range(8):
+                if b & (1 << j):
+                    down.add(i * 8 + j)
+        return down
+
+    def keycode(self, keysym_name):
+        ks = self.x11.XStringToKeysym(keysym_name.encode())
+        if not ks:
+            return 0
+        return self.x11.XKeysymToKeycode(self.dpy, ks)
+
+    def name(self, kc):
+        ks = self.x11.XkbKeycodeToKeysym(self.dpy, kc, 0, 0)
+        if not ks:
+            return "keycode%d" % kc
+        s = self.x11.XKeysymToString(ks)
+        return s.decode() if s else "keycode%d" % kc
+
+    def release(self, kc):
+        self.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
+
+    def sync(self):
+        self.x11.XSync(self.dpy, 0)
+
+    def close(self):
+        if self.dpy:
+            self.x11.XCloseDisplay(self.dpy)
+            self.dpy = None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="deskflow-unstick",
+        description="强制释放被 Deskflow 卡住的修饰键",
+    )
+    ap.add_argument(
+        "--all", action="store_true", help="释放当前按下的所有键，而不只是修饰键"
+    )
+    ap.add_argument("--check", action="store_true", help="只检测，不释放")
+    ap.add_argument("--quiet", action="store_true", help="静默模式")
+    ap.add_argument(
+        "--tag",
+        default="",
+        help="调用来源标记，写进日志便于区分手动执行与 enter command 自动执行",
+    )
+    args = ap.parse_args(argv)
+
+    tag = ("[%s] " % args.tag) if args.tag else ""
+
+    try:
+        x = X()
+    except Exception as exc:  # noqa: BLE001 - 需要把失败原因原样报给用户
+        print("deskflow-unstick: %s" % exc, file=sys.stderr)
+        return 2
+
+    try:
+        before = x.keymap()
+        mod_kcs = {}
+        for keysym in MODIFIER_KEYSYMS:
+            kc = x.keycode(keysym)
+            if kc:
+                mod_kcs[kc] = keysym
+
+        stuck = sorted(kc for kc in before if kc in mod_kcs)
+
+        if args.check:
+            if stuck:
+                if not args.quiet:
+                    print(
+                        "stuck modifiers: "
+                        + ", ".join("%s(%d)" % (mod_kcs[kc], kc) for kc in stuck)
+                    )
+                return 1
+            return 0
+
+        targets = sorted(before) if args.all else stuck
+        if not targets:
+            if tag:
+                log(tag + "no stuck modifier")
+            if not args.quiet:
+                print("no stuck modifier")
+            return 0
+
+        for kc in targets:
+            x.release(kc)
+        x.sync()
+        time.sleep(0.05)
+
+        after = x.keymap()
+        remaining = [kc for kc in targets if kc in after]
+        names = ", ".join(
+            "%s(%d)" % (LABELS.get(mod_kcs.get(kc), mod_kcs.get(kc) or x.name(kc)), kc)
+            for kc in targets
+        )
+
+        if remaining:
+            msg = "released %s, still down: %s" % (
+                names,
+                ", ".join(str(k) for k in remaining),
+            )
+            log(tag + "WARN " + msg)
+            if not args.quiet:
+                print(msg, file=sys.stderr)
+            return 3
+
+        log(tag + "released " + names)
+        if not args.quiet:
+            print("released " + names)
+        return 0
+    finally:
+        x.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

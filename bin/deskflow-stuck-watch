@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+deskflow-stuck-watch — Deskflow 修饰键锁死看门狗
+
+问题
+----
+Deskflow 客户端通过 XTest 向 X server 注入按键。当服务端漏发/重排 key-up，
+或客户端 KeyState 的 serverID→keycode 映射丢失时，X server 会永久认为某个
+修饰键处于按下状态（Ctrl 锁死）。该状态保存在 X server 中，重启 Deskflow
+客户端无法清除。
+
+本守护进程持续监视 X server 的键盘状态，当检测到某个修饰键"长时间按住"
+且没有任何鼠标按键按下（即不在拖拽/框选中）时，自动释放它，并把现场快照
+写入日志，便于定位真正的触发场景。
+
+用法
+----
+  deskflow-stuck-watch                 前台运行（调试）
+  deskflow-stuck-watch --dry-run       只检测和记录，不释放
+  deskflow-stuck-watch --once          只检查一轮就退出
+  deskflow-stuck-watch --hold-seconds 20
+  deskflow-stuck-watch --require-quiet 额外要求鼠标静止才释放（更保守）
+
+作为 systemd 用户服务运行见 deskflow-stuck-watch.service。
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import os
+import subprocess
+import sys
+import time
+
+MODIFIER_KEYSYMS = (
+    "Control_L",
+    "Control_R",
+    "Shift_L",
+    "Shift_R",
+    "Alt_L",
+    "Alt_R",
+    "Super_L",
+    "Super_R",
+    "Meta_L",
+    "Meta_R",
+    "ISO_Level3_Shift",
+    "ISO_Level5_Shift",
+    "Mode_switch",
+)
+
+# 这些修饰键单独按住是正常操作（Shift 选文字、Alt 菜单助记符），
+# 只有 Ctrl/Super/Meta/AltGr 长时间按住才几乎必然是卡键。
+SUSPECT_KEYSYMS = (
+    "Control_L",
+    "Control_R",
+    "Super_L",
+    "Super_R",
+    "Meta_L",
+    "Meta_R",
+    "ISO_Level3_Shift",
+    "ISO_Level5_Shift",
+    "Mode_switch",
+)
+
+STATE_DIR = os.path.expanduser("~/.local/share/deskflow-stuck")
+LOG_PATH = os.path.join(STATE_DIR, "watch.log")
+SNAPSHOT_DIR = os.path.join(STATE_DIR, "snapshots")
+LOG_MAX_BYTES = 2 * 1024 * 1024
+
+PointerRoot = 1
+RevertToPointerRoot = 1
+InputOnly = 2
+IsViewable = 2
+
+
+class WinAttr(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("class_", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p),
+    ]
+
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+XErrorHandler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+
+
+def _ignore_x_error(display, event):
+    """吞掉 X 协议错误（BadWindow/BadDrawable 等）。
+
+    焦点窗口随时可能被销毁，查询它必然偶发 BadWindow。默认处理器会
+    直接终止进程，这里改为忽略并返回 0。
+    """
+    return 0
+
+
+def log(msg):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+            os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def run(cmd, timeout=3):
+    try:
+        out = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            env=os.environ.copy(),
+        )
+        return out.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "<failed: %s>" % exc
+
+
+class X(object):
+    def __init__(self):
+        self.x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        self.xtst = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+        x11 = self.x11
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        x11.XQueryKeymap.restype = ctypes.c_int
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XStringToKeysym.restype = ctypes.c_ulong
+        x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToString.restype = ctypes.c_char_p
+        x11.XKeysymToString.argtypes = [ctypes.c_ulong]
+        x11.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        x11.XkbKeycodeToKeysym.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ubyte,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XGetInputFocus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        x11.XSetInputFocus.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        x11.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(WinAttr),
+        ]
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        # Xlib 默认错误处理器遇到 BadWindow 会直接 exit()。焦点窗口随时
+        # 可能被销毁（Deskflow 的 hider 窗口就是反复创建/销毁的），
+        # 因此必须装一个吞掉错误的处理器，否则守护进程会被拖死。
+        self._errhandler = XErrorHandler(_ignore_x_error)
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSetErrorHandler.argtypes = [XErrorHandler]
+        x11.XSetErrorHandler(self._errhandler)
+        self.xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self.xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+
+        self.dpy = x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise RuntimeError(
+                "cannot open X display (DISPLAY=%r)" % os.environ.get("DISPLAY")
+            )
+        self.root = x11.XDefaultRootWindow(self.dpy)
+
+    def keymap(self):
+        buf = ctypes.create_string_buffer(32)
+        self.x11.XQueryKeymap(self.dpy, buf)
+        down = set()
+        for i in range(32):
+            b = buf.raw[i]
+            if not b:
+                continue
+            for j in range(8):
+                if b & (1 << j):
+                    down.add(i * 8 + j)
+        return down
+
+    def pointer(self):
+        r = ctypes.c_ulong()
+        c = ctypes.c_ulong()
+        rx = ctypes.c_int()
+        ry = ctypes.c_int()
+        wx = ctypes.c_int()
+        wy = ctypes.c_int()
+        mask = ctypes.c_uint()
+        ok = self.x11.XQueryPointer(
+            self.dpy,
+            self.root,
+            ctypes.byref(r),
+            ctypes.byref(c),
+            ctypes.byref(rx),
+            ctypes.byref(ry),
+            ctypes.byref(wx),
+            ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        if not ok:
+            return (0, 0, 0)
+        return (rx.value, ry.value, mask.value)
+
+    def keycode(self, keysym_name):
+        ks = self.x11.XStringToKeysym(keysym_name.encode())
+        if not ks:
+            return 0
+        return self.x11.XKeysymToKeycode(self.dpy, ks)
+
+    def name(self, kc):
+        ks = self.x11.XkbKeycodeToKeysym(self.dpy, kc, 0, 0)
+        if not ks:
+            return "keycode%d" % kc
+        s = self.x11.XKeysymToString(ks)
+        return s.decode() if s else "keycode%d" % kc
+
+    def release(self, kc):
+        self.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
+
+    def sync(self):
+        self.x11.XSync(self.dpy, 0)
+
+    # ---- 焦点健康度（内联，避免每轮 fork 子进程）----
+
+    def focus(self):
+        w = ctypes.c_ulong()
+        rv = ctypes.c_int()
+        self.x11.XGetInputFocus(self.dpy, ctypes.byref(w), ctypes.byref(rv))
+        return w.value, rv.value
+
+    def attrs(self, win):
+        a = WinAttr()
+        if self.x11.XGetWindowAttributes(self.dpy, win, ctypes.byref(a)):
+            return a
+        return None
+
+    def focus_problem(self):
+        """返回焦点健康度信息 dict。
+
+        只把 Deskflow 的 cursor hider 窗口判为故障。该窗口的特征来自
+        XWindowsComputer::openWindow() 的 m_isPrimary == false 分支：
+        1x1、InputOnly、override_redirect=True。
+
+        override_redirect 是关键判据：普通应用（gedit、VS Code 等）的
+        1x1 InputOnly 辅助窗口 override_redirect 为 False，焦点落在上面
+        时应用仍能通过焦点传播收到按键，不能抢——否则会与用户正在操作
+        的应用反复争夺焦点。
+        """
+        win, _ = self.focus()
+        info = {"win": win, "problem": None, "override_redirect": 0, "mapped": 0}
+        if win in (0, PointerRoot):
+            return info
+        a = self.attrs(win)
+        if a is None:
+            info["problem"] = "焦点窗口已销毁"
+            return info
+        info["override_redirect"] = a.override_redirect
+        info["mapped"] = a.map_state == IsViewable
+        info["size"] = "%dx%d" % (a.width, a.height)
+        info["class"] = "InputOnly" if a.class_ == InputOnly else "InputOutput"
+
+        # 仅 Deskflow hider：1x1 + InputOnly + override_redirect
+        if a.override_redirect and a.class_ == InputOnly and a.width <= 1 and a.height <= 1:
+            info["problem"] = "焦点落在 Deskflow hider 窗口"
+        return info
+
+    def child_at_pointer(self):
+        r = ctypes.c_ulong()
+        c = ctypes.c_ulong()
+        rx = ctypes.c_int()
+        ry = ctypes.c_int()
+        wx = ctypes.c_int()
+        wy = ctypes.c_int()
+        mask = ctypes.c_uint()
+        ok = self.x11.XQueryPointer(
+            self.dpy, self.root, ctypes.byref(r), ctypes.byref(c),
+            ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx), ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        return c.value if ok else 0
+
+    def parent(self, win):
+        r = ctypes.c_ulong()
+        p = ctypes.c_ulong()
+        kids = ctypes.POINTER(ctypes.c_ulong)()
+        n = ctypes.c_uint()
+        ok = self.x11.XQueryTree(
+            self.dpy, win, ctypes.byref(r), ctypes.byref(p),
+            ctypes.byref(kids), ctypes.byref(n),
+        )
+        if kids:
+            self.x11.XFree(kids)
+        return p.value if ok else 0
+
+    def focusable_under_pointer(self):
+        """从指针下的窗口向上找第一个可接收键盘输入的可见窗口。"""
+        win = self.child_at_pointer()
+        seen = 0
+        while win and win != self.root and seen < 32:
+            a = self.attrs(win)
+            if a is not None and a.class_ != InputOnly and a.map_state == IsViewable \
+                    and not (a.width <= 1 and a.height <= 1):
+                return win
+            win = self.parent(win)
+            seen += 1
+        return 0
+
+    def is_focusable(self, win):
+        if not win or win in (0, PointerRoot):
+            return False
+        a = self.attrs(win)
+        return (
+            a is not None
+            and a.class_ != InputOnly
+            and a.map_state == IsViewable
+            and not (a.width <= 1 and a.height <= 1)
+        )
+
+    def fix_focus(self, last_good=None):
+        """把焦点从不可输入窗口移走，返回 (旧焦点, 新焦点, 动作)。
+
+        恢复优先级：
+          1. 上一个已知健康的焦点窗口（最贴近用户原本的操作位置）
+          2. 指针下的真实窗口
+          3. PointerRoot（焦点跟随鼠标）
+        """
+        old, _ = self.focus()
+        target = 0
+        action = ""
+        if last_good and self.is_focusable(last_good):
+            target, action = last_good, "last_good"
+        if not target:
+            target = self.focusable_under_pointer()
+            action = "pointer_window"
+        if not target:
+            target, action = PointerRoot, "PointerRoot"
+        self.x11.XSetInputFocus(self.dpy, target, RevertToPointerRoot, 0)
+        self.x11.XSync(self.dpy, 0)
+        new, _ = self.focus()
+        return old, new, action
+
+    def close(self):
+        if self.dpy:
+            self.x11.XCloseDisplay(self.dpy)
+            self.dpy = None
+
+
+def xtest_keyboard_id():
+    """返回 XTEST 键盘的 xinput 设备 id（用于快照）。"""
+    out = run(["xinput", "list", "--short"])
+    for line in out.splitlines():
+        if "XTEST keyboard" in line and "id=" in line:
+            try:
+                return line.split("id=")[1].split()[0]
+            except IndexError:
+                return None
+    return None
+
+
+def snapshot(x, stuck, hold_seconds):
+    """把故障现场写入快照文件，返回路径。"""
+    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(SNAPSHOT_DIR, "stuck-%s.txt" % stamp)
+    px, py, mask = x.pointer()
+    dev = xtest_keyboard_id()
+
+    lines = [
+        "time: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stuck modifiers: %s"
+        % ", ".join("%s(keycode %d)" % (x.name(kc), kc) for kc in stuck),
+        "held for >= %.1fs" % hold_seconds,
+        "keymap down: %s" % sorted(x.keymap()),
+        "pointer: x=%d y=%d button_mask=0x%04x" % (px, py, mask),
+        "",
+        "== xinput query-state (XTEST keyboard id=%s) ==" % dev,
+    ]
+    if dev:
+        lines.append(run(["xinput", "query-state", dev]))
+    lines += [
+        "",
+        "== deskflow windows ==",
+        run(["xwininfo", "-root", "-children"]),
+        "",
+        "== deskflow processes ==",
+        run(["pgrep", "-a", "-x", "deskflow-core"]),
+        run(["pgrep", "-a", "-x", "deskflow"]),
+        "",
+        "== deskflow connection ==",
+        run(["ss", "-tnp"]),
+        "",
+        "== xset q ==",
+        run(["xset", "q"]),
+    ]
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError as exc:
+        log("ERROR writing snapshot: %s" % exc)
+        return None
+    return path
+
+
+_notify_last = {}
+
+
+def notify(title, body, cooldown=0.0):
+    """桌面通知。cooldown>0 时同一标题在冷却期内只弹一次，避免反复打扰。"""
+    now = time.time()
+    if cooldown > 0:
+        last = _notify_last.get(title, 0.0)
+        if now - last < cooldown:
+            return
+        _notify_last[title] = now
+    run(["notify-send", "-a", "Deskflow", "-u", "normal", title, body], timeout=2)
+
+
+def input_doctor():
+    """调用 deskflow-input-doctor --check，返回 (退出码, 说明)。
+
+    看门狗只负责"修饰键卡住"；而"打不了字"还可能是焦点错位或键盘被
+    grab。这里复用同一个诊断器，把其它故障也纳入守护范围。
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deskflow-input-doctor")
+    if not os.path.exists(path):
+        return None, "input-doctor 不存在"
+    try:
+        out = subprocess.run(
+            [path, "--check"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=5,
+            env=os.environ.copy(),
+        )
+        return out.returncode, out.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="deskflow-stuck-watch",
+        description="监视并自动释放被 Deskflow 卡住的修饰键",
+    )
+    ap.add_argument(
+        "--hold-seconds",
+        type=float,
+        default=10.0,
+        help="修饰键持续按住超过该秒数才判定为卡键（默认 10）",
+    )
+    ap.add_argument(
+        "--interval", type=float, default=0.25, help="轮询间隔秒数（默认 0.25）"
+    )
+    ap.add_argument(
+        "--quiet-seconds",
+        type=float,
+        default=1.0,
+        help="配合 --require-quiet：指针需静止超过该秒数才动手（默认 1.0）",
+    )
+    ap.add_argument(
+        "--require-quiet",
+        action="store_true",
+        help="额外要求指针静止才释放。默认关闭，因为卡键时用户往往正在狂甩鼠标",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="只记录不释放")
+    ap.add_argument(
+        "--doctor-interval",
+        type=float,
+        default=10.0,
+        help="每隔多少秒用完整诊断器复核一次（含键盘 grab），默认 10；0 表示关闭",
+    )
+    ap.add_argument(
+        "--focus-guard",
+        action="store_true",
+        default=True,
+        help="每轮内联检查键盘焦点是否落在不可输入窗口（默认开启）",
+    )
+    ap.add_argument(
+        "--no-focus-guard",
+        dest="focus_guard",
+        action="store_false",
+        help="关闭焦点守护",
+    )
+    ap.add_argument(
+        "--focus-strikes",
+        type=int,
+        default=2,
+        help="连续多少轮检出焦点异常才修复（默认 2，约 0.5 秒）",
+    )
+    ap.add_argument(
+        "--focus-active-seconds",
+        type=float,
+        default=3.0,
+        help="最近多少秒内有本机输入活动才认为用户在本机（默认 3）",
+    )
+    ap.add_argument("--once", action="store_true", help="只检查一轮就退出")
+    ap.add_argument("--no-notify", action="store_true", help="不弹桌面通知")
+    ap.add_argument("--verbose", action="store_true", help="打印每次状态变化")
+    args = ap.parse_args(argv)
+
+    try:
+        x = X()
+    except Exception as exc:  # noqa: BLE001
+        log("FATAL %s" % exc)
+        print("deskflow-stuck-watch: %s" % exc, file=sys.stderr)
+        return 2
+
+    suspect = {}
+    for keysym in SUSPECT_KEYSYMS:
+        kc = x.keycode(keysym)
+        if kc:
+            suspect[kc] = keysym
+
+    log(
+        "start pid=%d hold=%.1fs require_quiet=%s dry_run=%s suspect=%s"
+        % (
+            os.getpid(),
+            args.hold_seconds,
+            args.require_quiet,
+            args.dry_run,
+            sorted(suspect.items()),
+        )
+    )
+
+    down_since = {}
+    last_motion = time.monotonic()
+    last_button = 0.0
+    last_pos = None
+    other_keys_prev = set()
+    cooldown_until = 0.0
+    released_count = 0
+    next_doctor = time.monotonic() + 5.0
+    doctor_strikes = 0
+    focus_strikes = 0
+    focus_fixes = 0
+    last_good_focus = 0
+    fix_times = []
+
+    try:
+        while True:
+            now = time.monotonic()
+            down = x.keymap()
+            px, py, mask = x.pointer()
+
+            if last_pos != (px, py):
+                last_pos = (px, py)
+                last_motion = now
+
+            # 任意鼠标按键按下（拖拽/框选/滚轮缩放）都算主动操作
+            if (mask & 0x1F00) != 0:
+                last_button = now
+
+            # 非修饰键有任何按下/抬起，说明用户正在正常打字；若此时还有
+            # 其他键正被按住（组合键、Ctrl+方向键扩选等 auto-repeat），
+            # 说明修饰键正在被实际使用，重置其计时避免打断合法长按。
+            other_keys = down - set(suspect)
+            if other_keys != other_keys_prev:
+                other_keys_prev = other_keys
+            if other_keys:
+                for kc in down_since:
+                    down_since[kc] = now
+
+            # 维护每个可疑修饰键的按下起始时间
+            for kc in list(down_since):
+                if kc not in down:
+                    if args.verbose:
+                        print("released %s after %.1fs" % (suspect.get(kc, kc), now - down_since[kc]))
+                    del down_since[kc]
+            for kc in down:
+                if kc in suspect and kc not in down_since:
+                    down_since[kc] = now
+                    if args.verbose:
+                        print("pressed %s" % suspect[kc])
+
+            if now >= cooldown_until:
+                candidates = [
+                    kc
+                    for kc, since in down_since.items()
+                    if now - since >= args.hold_seconds
+                ]
+                # 判定：修饰键长时间按住，且没有任何正在进行的用户操作。
+                # 卡键时用户往往正在移动鼠标试图"甩掉"卡住的修饰键，
+                # 所以默认不把"指针在动"当作忙碌信号，否则永远等不到释放。
+                buttons_down = (mask & 0x1F00) != 0
+                recently_clicked = (now - last_button) < args.hold_seconds
+                moving = (now - last_motion) < args.quiet_seconds
+                busy = buttons_down or recently_clicked or (args.require_quiet and moving)
+                if candidates and not busy:
+                    stuck = sorted(candidates)
+                    path = snapshot(x, stuck, args.hold_seconds)
+                    names = ", ".join("%s(%d)" % (suspect[kc], kc) for kc in stuck)
+                    if args.dry_run:
+                        log("DETECTED (dry-run) %s snapshot=%s" % (names, path))
+                        if not args.no_notify:
+                            notify("Deskflow 检测到卡键", "%s 已按住超过 %.0f 秒" % (names, args.hold_seconds))
+                    else:
+                        # Deskflow 可能在同一时刻再次注入按键，单次释放会失败，
+                        # 因此重试几轮直到 X server 报告已抬起。
+                        remaining = sorted(stuck)
+                        for attempt in range(1, 4):
+                            for kc in remaining:
+                                x.release(kc)
+                            x.sync()
+                            time.sleep(0.05)
+                            after = x.keymap()
+                            remaining = [kc for kc in remaining if kc in after]
+                            if not remaining:
+                                break
+                            log("retry %d: %s still down" % (attempt, remaining))
+                        if remaining:
+                            log(
+                                "RELEASE-FAILED %s still down: %s snapshot=%s"
+                                % (names, remaining, path)
+                            )
+                        else:
+                            released_count += 1
+                            log(
+                                "RELEASED %s after %.1fs snapshot=%s"
+                                % (names, args.hold_seconds, path)
+                            )
+                            if not args.no_notify:
+                                notify(
+                                    "Deskflow 已自动释放卡住的修饰键",
+                                    "%s 按住超过 %.0f 秒，已强制释放" % (names, args.hold_seconds),
+                                    cooldown=60.0,
+                                )
+                    for kc in stuck:
+                        down_since.pop(kc, None)
+                    cooldown_until = now + max(2.0, args.hold_seconds)
+
+            # 焦点健康度：Deskflow 的 XWindowsComputer::leave() 会把焦点
+            # 交给自己的 1x1 InputOnly hider 窗口，回到本机后 enter() 又
+            # 把这个 hider 恢复成焦点，导致键盘事件无人接收（完全打不了字）。
+            # 这类故障不会让 keymap 出现卡键，必须单独盯焦点。
+            # 内联检查（不 fork 子进程），因此可以每轮都做，修复延迟 < 1s。
+            if args.focus_guard:
+                fi = x.focus_problem()
+                problem = fi["problem"]
+                if problem:
+                    # 安全闸门：Deskflow 正常切到别的电脑时，hider 窗口
+                    # 本来就是"已映射 + 持有焦点"，这是设计行为，不能抢。
+                    # 判据：本机没有任何输入活动（指针不动、无按键）说明
+                    # 用户正在别的电脑上操作，此时不动手。
+                    active = (now - last_motion) < args.focus_active_seconds or bool(down)
+                    if not active:
+                        focus_strikes = 0
+                    else:
+                        focus_strikes += 1
+                        if focus_strikes == 1:
+                            log(
+                                "FOCUS-BAD %s win=0x%08x size=%s class=%s mapped=%d override=%d strikes=%d"
+                                % (
+                                    problem, fi["win"], fi.get("size", "?"),
+                                    fi.get("class", "?"), fi["mapped"],
+                                    fi["override_redirect"], focus_strikes,
+                                )
+                            )
+                        if focus_strikes >= args.focus_strikes:
+                            old, new, action = x.fix_focus(last_good_focus)
+                            log(
+                                "FOCUS-FIX %s 0x%08x -> 0x%08x (%s)"
+                                % (problem, old, new, action)
+                            )
+                            if not args.no_notify:
+                                notify(
+                                    "Deskflow 已修复输入焦点",
+                                    "%s，焦点已重置" % problem,
+                                    cooldown=60.0,
+                                )
+                            focus_strikes = 0
+                            focus_fixes += 1
+                            # 退避：若短时间内反复修复，说明在与 Deskflow
+                            # 抢焦点，逐步拉长冷却，避免形成抖动。
+                            recent = [t for t in fix_times if now - t < 30.0]
+                            recent.append(now)
+                            fix_times[:] = recent
+                            backoff = min(8.0, 0.5 * (2 ** max(0, len(recent) - 2)))
+                            cooldown_until = max(cooldown_until, now + backoff)
+                else:
+                    focus_strikes = 0
+                    if x.is_focusable(fi["win"]):
+                        last_good_focus = fi["win"]
+
+            # 定期用完整诊断器复核（含键盘 grab 检测），作为兜底。
+            if now >= next_doctor:
+                next_doctor = now + (args.doctor_interval if args.doctor_interval > 0 else 1e9)
+                code, detail = input_doctor()
+                if code == 0:
+                    doctor_strikes = 0
+                elif code is None:
+                    pass
+                else:
+                    doctor_strikes += 1
+                    log(
+                        "INPUT-UNHEALTHY code=%d strikes=%d detail=%s"
+                        % (code, doctor_strikes, detail.replace("\n", " | ")[:400])
+                    )
+                    if doctor_strikes >= 3:
+                        # 连续 3 次异常才动手，避免瞬时抖动误伤
+                        fixed = run(
+                            [
+                                os.path.join(
+                                    os.path.dirname(os.path.abspath(__file__)),
+                                    "deskflow-input-doctor",
+                                ),
+                                "--fix",
+                            ]
+                        )
+                        log("INPUT-FIX code=%d result=%s" % (code, fixed.replace("\n", " | ")[:400]))
+                        if not args.no_notify:
+                            what = {2: "键盘被程序占用", 3: "输入焦点错位"}.get(code, "输入通道异常")
+                            notify("Deskflow 已修复输入通道", "%s，已自动重置" % what, cooldown=60.0)
+                        doctor_strikes = 0
+                        next_doctor = now + max(5.0, args.hold_seconds)
+
+            if args.once:
+                break
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        log("stop (interrupted), released=%d focus_fixes=%d" % (released_count, focus_fixes))
+    finally:
+        x.close()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

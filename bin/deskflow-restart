@@ -1,0 +1,57 @@
+#!/bin/bash
+#
+# 重启 Deskflow（Flatpak GUI 应用）。
+# 用于每日定时重启，避免长期运行累积错误。
+#
+set -u
+
+APP_ID=org.deskflow.deskflow
+LOG_TAG=deskflow-restart
+log() { logger -t "$LOG_TAG" "$*"; }
+
+# 图形会话环境（用户 systemd 已提供，此处兜底）
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-/run/user/1000/gdm/Xauthority}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+
+log "start"
+
+# 1. 优雅停止：先 SIGTERM 主进程，等待退出
+PIDS=$(pgrep -x deskflow 2>/dev/null)
+if [ -n "$PIDS" ]; then
+    log "stopping deskflow (pids: $(echo $PIDS | tr '\n' ' '))"
+    kill -TERM $PIDS 2>/dev/null
+    for i in $(seq 1 20); do
+        pgrep -x deskflow >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    # 2. 仍未退出则强制结束
+    if pgrep -x deskflow >/dev/null 2>&1; then
+        log "force killing deskflow"
+        pkill -KILL -x deskflow 2>/dev/null
+        sleep 1
+    fi
+else
+    log "deskflow not running"
+fi
+
+# 3. 清理可能残留的 core 进程
+pkill -KILL -x deskflow-core 2>/dev/null
+
+# 4. 重新启动
+log "starting deskflow"
+nohup flatpak run --branch=stable --arch=x86_64 --command=deskflow "$APP_ID" \
+    >/dev/null 2>&1 &
+disown 2>/dev/null
+
+# 5. 确认启动成功
+sleep 5
+if pgrep -x deskflow >/dev/null 2>&1; then
+    log "deskflow restarted ok (pid: $(pgrep -x deskflow | tr '\n' ' '))"
+else
+    log "ERROR: deskflow failed to start"
+    exit 1
+fi
+
+log "done"
+exit 0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart Deskflow to clear accumulated errors
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/deskflow-restart
+TimeoutStartSec=120
+# 只结束主进程，不清理 cgroup 内其他进程（flatpak 应用在独立 scope 中）
+KillMode=process
