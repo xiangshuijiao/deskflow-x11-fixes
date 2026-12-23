@@ -1,5 +1,39 @@
 # 变更记录
 
+## 2026-12-23（补丁）
+
+### 修复：`deskflow-server-unstick.ps1` 在 Windows PowerShell 5.1 下解析失败
+
+**报错**：
+
+```
+所在位置 ...\deskflow-server-unstick.ps1:160 字符: 1
++ }
++ ~
+表达式或语句中包含意外的标记"}"
+赋值表达式无效。赋值运算符输入必须是能够接受赋值的对象
+```
+
+**根因**：文件没有 UTF-8 BOM。PowerShell 5.1 对无 BOM 文件按系统 ANSI
+代码页解码（中文 Windows 是 GBK），中文注释变成乱码后破坏了语法解析，
+解析器把 `$ModifierVKs = [ordered]@{` 之后的内容全部误判。
+
+**同时修掉的 3 个兼容性缺陷**：
+
+1. **PowerShell 值类型赋值陷阱** — `$input.u.ki.wVk = ...` 这类写法
+   在 PowerShell 里是给**副本**赋值，原结构体不变，`SendInput` 会收到
+   全零的 `INPUT`。已把全部 SendInput 逻辑移入 C#。
+2. **`$input` 是 PowerShell 自动变量** — 已改名为 `$item`。
+3. **`Add-Type -MemberDefinition` 不支持 `using` 指令** — 已把
+   `System.Runtime.InteropServices.*` 全部写成完全限定名。
+
+**另外**：交互式运行时不再调用 `exit`，否则会直接关掉用户的终端窗口。
+计划任务 / 管道调用（stdin 被重定向）时才设置退出码。
+
+**文件格式**：UTF-8 with BOM + CRLF。
+
+---
+
 ## 2026-12-23
 
 ### 新增：Windows 服务端修饰键重同步（根治"每个字母都变成 Ctrl+字母"）
