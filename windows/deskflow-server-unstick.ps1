@@ -38,6 +38,10 @@
 .PARAMETER IntervalSeconds
     -Watch 模式的检查间隔，默认 5 秒。
 
+.PARAMETER IdleSeconds
+    -Watch 模式下，用户空闲多少秒才执行重同步，默认 3 秒。
+    避免在打字过程中打断输入。
+
 .EXAMPLE
     .\deskflow-server-unstick.ps1
     立即修复一次。
@@ -56,7 +60,8 @@ param(
     [switch]$Force,
     [switch]$Quiet,
     [switch]$Watch,
-    [int]$IntervalSeconds = 5
+    [int]$IntervalSeconds = 5,
+    [int]$IdleSeconds = 3
 )
 
 $ErrorActionPreference = 'Stop'
@@ -115,6 +120,15 @@ if (-not ('DeskflowUnstick.Native' -as [type])) {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern int MapVirtualKey(uint uCode, uint uMapType);
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    public struct LASTINPUTINFO {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
     private const uint INPUT_KEYBOARD = 1;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
@@ -162,6 +176,14 @@ if (-not ('DeskflowUnstick.Native' -as [type])) {
     // 该虚拟键当前是否物理按下。
     public static bool IsDown(int vk) {
         return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+
+    // 距离最后一次键盘/鼠标输入过去了多少毫秒。
+    public static uint GetIdleMilliseconds() {
+        LASTINPUTINFO lii = new LASTINPUTINFO();
+        lii.cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref lii)) return 0;
+        return (uint)System.Environment.TickCount - lii.dwTime;
     }
 '@
 }
@@ -248,6 +270,13 @@ function Invoke-Resync {
 # ---------------------------------------------------------------------------
 
 function Invoke-Once {
+    # 注意：不能用 GetAsyncKeyState 判断"是否卡住"。
+    # 这个故障的根因是 Deskflow 自己的影子状态（g_keyState / m_keys），
+    # 而 GetAsyncKeyState 读的是 Windows 内核的真实键盘状态。
+    # Ctrl 物理上早就松开了，所以 GetAsyncKeyState 永远返回 up，
+    # 即使故障正在发生也检测不到。
+    #
+    # 因此这里只做"无条件重同步"，把 before/after 作为参考信息记录。
     $before = Get-StuckModifiers
     $beforeText = if ($before.Count -gt 0) { $before -join ', ' } else { '(none)' }
 
@@ -270,20 +299,27 @@ function Invoke-Once {
 }
 
 if ($Watch) {
-    Write-Log "WATCH: 启动常驻监控，间隔 ${IntervalSeconds}s，日志 $LogPath"
-    $lastStuck = $null
+    # 常驻模式：空闲时无条件重同步。
+    #
+    # 为什么不用"检测到卡住才修"：如上所述，GetAsyncKeyState 看不到
+    # Deskflow 的影子状态，无法可靠检测。而重同步本身是幂等的、
+    # 无副作用的（注入一对 down/up，Deskflow 会立刻全量重同步），
+    # 所以改成"空闲就修"更可靠。
+    #
+    # 用 GetLastInputInfo 保证只在用户没有输入时动手，避免打断打字。
+    $idleMs = [int]($IdleSeconds * 1000)
+    Write-Log "WATCH: 启动常驻监控，间隔 ${IntervalSeconds}s，空闲阈值 ${IdleSeconds}s，日志 $LogPath"
     while ($true) {
         try {
-            $stuck = Get-StuckModifiers
-            if ($stuck.Count -gt 0) {
-                $key = $stuck -join ','
-                if ($key -ne $lastStuck) {
-                    Write-Log "DETECTED: 修饰键卡住: $key，开始重同步"
-                    $rc = Invoke-Once
-                    if ($rc -eq 0) { $lastStuck = $null } else { $lastStuck = $key }
+            $idle = [DeskflowUnstick.Native]::GetIdleMilliseconds()
+            if ($idle -ge $idleMs) {
+                $rc = Invoke-Once
+                if ($rc -ne 0) {
+                    Write-Log "WATCH: 重同步返回 $rc"
                 }
-            } else {
-                $lastStuck = $null
+                # 修完再等一个完整间隔，避免连续触发
+                Start-Sleep -Seconds $IntervalSeconds
+                continue
             }
         } catch {
             Write-Log "ERROR: $($_.Exception.Message)"
