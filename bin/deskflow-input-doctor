@@ -21,7 +21,13 @@ Deskflow 客户端出问题时，"打不了字"其实可能是好几种完全不
   D. 焦点正常、键盘也干净，但某个应用自己不接收
      -> 这是应用层问题，与 Deskflow / X11 无关
 
-看门狗只覆盖 A。本脚本把 A~D 全部区分开，并能对 B/C 做急救。
+  E. X 层完全干净，但注入的按键事件仍带修饰位
+     -> "每个字母都变成 Ctrl+字母"（f→查找、s→保存）
+     -> 根因在 Deskflow 服务端：MSWindowsHook 的影子键盘状态
+        把 Ctrl 记成一直按下，下发的 mask 带 KeyModifierControl
+     -> 本机无法根治，需在服务端运行 deskflow-server-unstick.ps1
+
+看门狗只覆盖 A。本脚本把 A~E 全部区分开，并能对 B/C 做急救。
 
 用法
 ----
@@ -37,6 +43,7 @@ Deskflow 客户端出问题时，"打不了字"其实可能是好几种完全不
   2  B: 键盘被 grab
   3  C: 焦点落在不可输入窗口
   4  无法连接 X display
+  5  E: 事件带修饰位（服务端 mask 污染，需在 Windows 端修复）
 """
 
 import argparse
@@ -44,7 +51,11 @@ import ctypes
 import ctypes.util
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 
 MODIFIER_KEYSYMS = (
@@ -70,6 +81,107 @@ PointerRoot = 1
 RevertToPointerRoot = 1
 InputOnly = 2
 IsViewable = 2
+
+# X11 修饰位（与 X.h 一致）
+SHIFT_MASK = 1 << 0
+LOCK_MASK = 1 << 1
+CONTROL_MASK = 1 << 2
+MOD1_MASK = 1 << 3
+MOD4_MASK = 1 << 6
+
+MODIFIER_BITS = (
+    (CONTROL_MASK, "Ctrl"),
+    (SHIFT_MASK, "Shift"),
+    (MOD1_MASK, "Alt"),
+    (MOD4_MASK, "Super"),
+)
+
+
+def probe_event_modifiers(timeout=1.2):
+    """用 XI2 抓包，返回最近一次 KeyPress 的 effective 修饰位。
+
+    这是区分"X 层卡键"和"应用层卡键"的唯一可靠手段：
+      - X 层卡键：XQueryKeymap 里能看到修饰键按下
+      - 应用层卡键：XQueryKeymap 干净，但注入的按键事件仍带修饰位
+        （Deskflow 服务端下发的 mask 里带了 Control，客户端按 mask
+         主动按下 Ctrl，所以事件本身带修饰位）
+
+    返回 (mask, error)。mask 为 None 表示没抓到按键事件。
+    """
+    try:
+        # xinput 在管道下是块缓冲，必须用 stdbuf -oL 强制行缓冲，
+        # 否则事件会一直卡在 libc 缓冲区里读不到。
+        cmd = ["xinput", "test-xi2", "--root"]
+        if shutil.which("stdbuf"):
+            cmd = ["stdbuf", "-oL"] + cmd
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+    except (OSError, ValueError) as exc:
+        return None, "无法启动 xinput: %s" % exc
+
+    lines = []
+
+    def reader():
+        try:
+            for raw in proc.stdout:
+                lines.append(raw.rstrip("\n"))
+        except (ValueError, OSError):
+            pass
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    time.sleep(1.0)
+
+    # 注入一个不带任何修饰键的 'f'，看事件实际带什么修饰位
+    try:
+        x = X()
+    except Exception:  # noqa: BLE001
+        proc.terminate()
+        return None, "无法连接 X display"
+
+    try:
+        fkc = x.keycode("f")
+        if not fkc:
+            proc.terminate()
+            return None, "找不到 'f' 的 keycode"
+        x.xtst.XTestFakeKeyEvent(x.dpy, fkc, 1, 0)
+        x.sync()
+        time.sleep(0.04)
+        x.xtst.XTestFakeKeyEvent(x.dpy, fkc, 0, 0)
+        x.sync()
+    finally:
+        x.close()
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(0.05)
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+    cur_type = None
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("EVENT type"):
+            cur_type = s
+        elif s.startswith("modifiers:") and cur_type and "KeyPress" in cur_type:
+            m = re.search(r"effective:\s*(0x[0-9a-fA-F]+|\d+)", s)
+            if m:
+                return int(m.group(1), 0), None
+    return None, "未捕获到 KeyPress 事件"
+
+
+def describe_mask(mask):
+    names = [name for bit, name in MODIFIER_BITS if mask & bit]
+    return ", ".join(names) if names else "无"
 
 
 class XkbStateRec(ctypes.Structure):
@@ -187,6 +299,13 @@ class X:
         self.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
         self.x11.XSync(self.dpy, 0)
 
+    def press_key(self, kc):
+        self.xtst.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
+        self.x11.XSync(self.dpy, 0)
+
+    def sync(self):
+        self.x11.XSync(self.dpy, 0)
+
     def grab_test(self):
         # 菜单弹出、拖放、截图工具、GTK 剪贴板操作都会短暂持有 active grab，
         # 单次探测极易误报。连续重试，只要有一次成功就认为键盘可用。
@@ -260,8 +379,13 @@ class X:
             self.dpy = None
 
 
-def diagnose(x):
-    """返回 (校验结果 dict, 结论码)"""
+def diagnose(x, probe_events=False):
+    """返回 (校验结果 dict, 结论码)
+
+    probe_events=True 时额外做 E 类探测（注入一个裸 'f' 看事件带什么
+    修饰位）。该探测会把真实的 'f' 送进当前焦点窗口，有副作用，因此
+    默认关闭，只在用户显式要求时启用。
+    """
     res = {}
     dpy_ok = True
 
@@ -315,6 +439,24 @@ def diagnose(x):
                 focus_bad = "焦点落在 Deskflow hider 窗口（1x1 InputOnly override-redirect）"
     res["focus_problem"] = focus_bad
 
+    # --- E: X 层干净但事件带修饰位（服务端 mask 污染）---
+    # 这是"每个字母都变成 Ctrl+字母"的根因：Deskflow 服务端
+    # MSWindowsHook 的影子键盘状态把 Ctrl 记成一直按下，
+    # 于是下发的每个按键事件 mask 都带 KeyModifierControl，
+    # 客户端 KeyMap::mapKey() 按 mask 主动按下 Ctrl。
+    # 此时 XQueryKeymap 完全干净，只有抓包能看到修饰位。
+    res["event_modifiers"] = None
+    if probe_events and not stuck and g == 0 and not focus_bad:
+        mask, err = probe_event_modifiers()
+        if err:
+            res["event_modifiers"] = {"mask": None, "error": err}
+        else:
+            res["event_modifiers"] = {
+                "mask": mask,
+                "names": describe_mask(mask),
+                "polluted": bool(mask & (CONTROL_MASK | MOD1_MASK | MOD4_MASK)),
+            }
+
     # --- 结论优先级 ---
     if stuck:
         return res, 1
@@ -322,6 +464,9 @@ def diagnose(x):
         return res, 2
     if focus_bad:
         return res, 3
+    em = res.get("event_modifiers")
+    if em and em.get("polluted"):
+        return res, 5
     return res, 0
 
 
@@ -330,6 +475,12 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true", help="静默体检，只用退出码表示结果")
     ap.add_argument("--fix", action="store_true", help="对 grab/焦点错位做急救")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument(
+        "--probe-events",
+        action="store_true",
+        help="额外做 E 类探测：注入一个裸 'f' 检查事件是否带修饰位。"
+        "注意：会把真实的 'f' 送进当前焦点窗口，有副作用",
+    )
     args = ap.parse_args(argv)
 
     try:
@@ -342,7 +493,7 @@ def main(argv=None):
         return 4
 
     try:
-        res, code = diagnose(x)
+        res, code = diagnose(x, probe_events=args.probe_events)
 
         if args.fix:
             fixed = []
@@ -351,7 +502,7 @@ def main(argv=None):
                 for m in res["stuck_modifiers"]:
                     x.release_key(m["keycode"])
                 time.sleep(0.1)
-                res2, code2 = diagnose(x)
+                res2, code2 = diagnose(x, probe_events=args.probe_events)
                 res["fix"] = {
                     "action": "release_modifiers",
                     "keys": [m["name"] for m in res["stuck_modifiers"]],
@@ -375,11 +526,42 @@ def main(argv=None):
                 new, _ = x.focus()
                 res["fix"] = {"action": action, "from": old, "to": new}
                 fixed.append("焦点已从 0x%08x 重置到 0x%08x" % (old, new))
-                res2, code2 = diagnose(x)
+                res2, code2 = diagnose(x, probe_events=args.probe_events)
                 res["after"] = {"code": code2, "focus": res2["focus"], "focus_problem": res2["focus_problem"]}
                 code = code2
             elif code == 0:
                 fixed.append("无需急救：输入通道健康")
+            elif code == 5:
+                # E 类：X 层干净但事件带修饰位。本机无法根治，
+                # 但可以用 down->up 重同步让应用层收到一对完整事件，
+                # 从而清掉应用侧残留的修饰键状态（临时缓解）。
+                unstick = os.path.expanduser("~/.local/bin/deskflow-unstick")
+                if os.path.exists(unstick):
+                    try:
+                        subprocess.run(
+                            [unstick, "--force", "--quiet", "--tag", "doctor-fix"],
+                            timeout=10,
+                            check=False,
+                        )
+                        fixed.append(
+                            "已强制重同步修饰键（临时缓解）。"
+                            "根治需在 Windows 服务端运行 deskflow-server-unstick.ps1"
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        fixed.append("重同步失败: %s" % exc)
+                else:
+                    fixed.append(
+                        "未找到 deskflow-unstick，无法自动缓解。"
+                        "根治需在 Windows 服务端运行 deskflow-server-unstick.ps1"
+                    )
+                res2, code2 = diagnose(x, probe_events=args.probe_events)
+                res["after"] = {
+                    "code": code2,
+                    "focus": res2["focus"],
+                    "focus_problem": res2["focus_problem"],
+                    "event_modifiers": res2.get("event_modifiers"),
+                }
+                code = code2
             else:
                 fixed.append("该故障类型不支持自动急救，需人工处理")
             res["fix_messages"] = fixed
@@ -432,12 +614,27 @@ def main(argv=None):
             if "after" in res:
                 print("     复检结论码=%d  focus=%s" % (res["after"]["code"], res["after"]["focus"].get("kind")))
 
+        em = res.get("event_modifiers")
+        if em:
+            print("\n[E] 按键事件修饰位（XI2 抓包）")
+            if em.get("error"):
+                print("  ⚠️  无法探测: %s" % em["error"])
+            elif em.get("polluted"):
+                print("  ❌ 注入的裸 'f' 事件带修饰位: %s (mask=0x%02x)"
+                      % (em["names"], em["mask"]))
+                print("     这是 Deskflow 服务端 mask 污染：Windows 端 MSWindowsHook")
+                print("     的影子键盘状态把 Ctrl 记成一直按下。")
+                print("     根治：在 Windows 服务端运行 deskflow-server-unstick.ps1")
+            else:
+                print("  ✅ 事件修饰位干净 (mask=0x%02x)" % em["mask"])
+
         print("\n=== 结论 ===")
         verdict = {
             0: "✅ 输入通道健康。若仍无法打字，问题在具体应用（与 Deskflow/X11 无关）。",
             1: "❌ 修饰键卡住 -> 运行 deskflow-unstick 立即释放（看门狗也会自动处理）。",
             2: "❌ 键盘被某客户端 grab -> 找出并重启该程序。",
             3: "❌ 焦点错位 -> 运行 deskflow-input-doctor --fix 重置焦点。",
+            5: "❌ 服务端 mask 污染 -> 在 Windows 端运行 deskflow-server-unstick.ps1 根治。",
         }
         print("  " + verdict.get(code, "未知状态"))
         return code
