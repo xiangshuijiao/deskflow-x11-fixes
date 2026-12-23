@@ -134,24 +134,33 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 # ---------------------------------------------------------------- 配置提示
-say "还需要手动完成的两步"
-cat <<'EOF'
-  1) Deskflow 退出钩子（让切回本机时自动释放残留修饰键）
+say "还需要手动完成的三步"
+cat <<EOF
+  1) Deskflow 进入 / 退出钩子（自动重同步 / 释放修饰键）
      在 Deskflow GUI 里：编辑 → 首选项 → 高级
-       勾选「启用退出命令」
-       命令填：/home/<你的用户名>/.local/bin/deskflow-unstick --quiet --tag exit-hook
+       勾选「启用进入命令」，命令填：
+         ${BIN_DIR}/deskflow-unstick --force --quiet --tag enter-hook
+       勾选「启用退出命令」，命令填：
+         ${BIN_DIR}/deskflow-unstick --quiet --tag exit-hook
      或直接改配置文件（路径见 docs/deskflow.conf.example）：
        [core]
+       enableEnterCommand=true
        enableExitCommand=true
-       exitCommand=/home/<你的用户名>/.local/bin/deskflow-unstick --quiet --tag exit-hook
+       enterCommand=${BIN_DIR}/deskflow-unstick --force --quiet --tag enter-hook
+       exitCommand=${BIN_DIR}/deskflow-unstick --quiet --tag exit-hook
 
-  2) Windows 服务端剪贴板上限
+  2) Windows 服务端修饰键重同步（根治"每个字母都变成 Ctrl+字母"）
+     把 windows/deskflow-server-unstick.ps1 复制到 Windows，然后：
+       .\deskflow-server-unstick.ps1          # 立即修复一次
+       .\deskflow-server-unstick.ps1 -Watch   # 常驻监控（建议配计划任务）
+
+  3) Windows 服务端剪贴板上限
      不要设成 100MB 以上（上游 issue #10514：大图会让服务端停止接受连接）。
      建议 16–32MB。
 
   验证：
-     ~/.local/bin/deskflow-input-doctor --check ; echo "rc=$?"   # 期望 rc=0
-     ~/.local/bin/deskflow-unstick --check      ; echo "rc=$?"   # 期望 rc=0
+     ${BIN_DIR}/deskflow-input-doctor --check ; echo "rc=\$?"   # 期望 rc=0
+     ${BIN_DIR}/deskflow-unstick --check      ; echo "rc=\$?"   # 期望 rc=0
      xclip -o -selection clipboard -t TARGETS                    # 图片时应有 image/png
 EOF
 
