@@ -4,7 +4,8 @@
 #   ~/.var/app/org.deskflow.deskflow/config/Deskflow/Deskflow.conf
 #
 # 关键项：
-#   [core] enableExitCommand / exitCommand  -> 切回本机时自动释放残留修饰键
+#   [core] enableEnterCommand / enterCommand -> 鼠标进入本机时自动重同步修饰键
+#   [core] enableExitCommand / exitCommand   -> 鼠标离开本机时自动释放残留修饰键
 #   [server] clipboardSize                  -> 单位 MiB，默认 3，建议 16-32
 #   [computer_<名字>] weakX11Focus          -> 只影响 leave()，挡不住 enter() 的焦点污染
 #
@@ -79,9 +80,9 @@ xtestIsXineramaUnaware=false
 [core]
 computerName=System-Product-Name
 coreMode=1
-enableEnterCommand=false
+enableEnterCommand=true
 enableExitCommand=true
-enterCommand=
+enterCommand=/home/<你的用户名>/.local/bin/deskflow-unstick --force --quiet --tag enter-hook
 exitCommand=/home/<你的用户名>/.local/bin/deskflow-unstick --quiet --tag exit-hook
 interface=192.168.137.46
 language=zh_CN
