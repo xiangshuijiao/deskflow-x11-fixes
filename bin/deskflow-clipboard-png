@@ -548,11 +548,40 @@ class Bridge:
         self.last_publish = 0.0
         self.converted = 0
         self.last_owner = 0
+        # 失败退避：Deskflow 的 XWindowsClipboard 只有 0.25s 超时
+        # （XWindowsClipboard.cpp:1222，源码注释 "FIXME -- is this too short?"），
+        # 大图或服务端繁忙时 fetch 会失败。失败后指数退避，避免每秒
+        # 20 次重试把 Deskflow 事件循环拖死（那会导致 XTest 注入丢键）。
+        self.fail_streak = 0
+        self.next_attempt = 0.0
+        self._last_log_msg = None
+        self._last_log_time = 0.0
+
+    def _log_throttled(self, msg, interval=10.0):
+        """相同消息在 interval 秒内只记一次，避免日志爆炸。"""
+        now = time.time()
+        if msg == self._last_log_msg and now - self._last_log_time < interval:
+            return
+        self._last_log_msg = msg
+        self._last_log_time = now
+        log(msg)
+
+    def _backoff(self):
+        self.fail_streak += 1
+        delay = min(30.0, 1.0 * (2 ** min(self.fail_streak - 1, 5)))
+        self.next_attempt = time.time() + delay
+        return delay
+
+    def _reset_backoff(self):
+        self.fail_streak = 0
+        self.next_attempt = 0.0
 
     def owner(self):
         return X11.XGetSelectionOwner(self.display, self.atoms["CLIPBOARD"])
 
     def check(self):
+        if time.time() < self.next_attempt:
+            return
         owner = self.owner()
         if owner == self.pub.win:
             return
@@ -569,10 +598,15 @@ class Bridge:
                     names.add(name)
                     break
         if "image/png" in names or "image/bmp" not in names:
+            self._reset_backoff()
             return
         bmp, _ = self.reader.fetch(self.atoms["image/bmp"], timeout=5.0)
         if not bmp:
-            log("image/bmp advertised but fetch failed")
+            delay = self._backoff()
+            self._log_throttled(
+                "image/bmp advertised but fetch failed (backoff %.0fs, streak %d)"
+                % (delay, self.fail_streak)
+            )
             return
         # 不做内容去重：Deskflow 每次从服务端拿到剪贴板都只带 image/bmp，
         # 必须重新补上 image/png 才能粘贴。死循环不会发生——桥接发布后
@@ -597,8 +631,12 @@ class Bridge:
             payload["TEXT"] = text
         self.last_publish = time.time()
         if not self.pub.publish(payload):
-            log("failed to take CLIPBOARD ownership")
+            delay = self._backoff()
+            self._log_throttled(
+                "failed to take CLIPBOARD ownership (backoff %.0fs)" % delay
+            )
             return
+        self._reset_backoff()
         self.self_owned = True
         self.converted += 1
         log(
