@@ -256,6 +256,154 @@ image/png
 
 ---
 
+## 故障 4：剪贴板桥接拖死 Deskflow 事件循环
+
+### 代码路径
+
+`src/lib/platform/XWindowsClipboard.cpp:1222`
+
+```cpp
+static const auto s_timeout = 0.25;  // FIXME -- is this too short?
+```
+
+Deskflow 读取 X11 剪贴板时只等 0.25 秒。源码作者自己都标注了疑问。
+
+### 触发链
+
+1. 桥接每 0.5 秒轮询一次剪贴板 owner
+2. 发现只有 `image/bmp` 就调 `fetch()` 取数据，超时 5 秒
+3. 大图或服务端繁忙时 `fetch()` 失败
+4. 桥接立刻重试（无退避），日志每秒写约 20 条
+5. Deskflow 同时也在抢剪贴板，反复超时
+6. **Deskflow 事件循环被阻塞，XTest 注入的按键事件丢失**
+
+实测日志：17:47–17:52 五分钟内 7311 条 `image/bmp advertised but fetch failed`。
+
+### 为什么表现为"打不了字"
+
+本机没有物理键盘（`/proc/bus/input/devices` 只有 Power Button / Sleep Button /
+Video Bus / Eee PC WMI hotkeys）。所有按键都靠 Deskflow 用 XTest 注入。
+事件循环一卡，注入就丢，用户看到的就是"键盘没反应"。
+
+### 修复
+
+`deskflow-clipboard-png` 加指数退避（1s → 2s → 4s → 8s → 16s → 30s）
+和日志限流（相同消息 10 秒内只记一次）。成功发布或剪贴板已带
+`image/png` 时重置退避。
+
+---
+
+## 故障 5：Ctrl 卡在 Windows 服务端（"每个字母都变成 Ctrl+字母"）
+
+这是最隐蔽的一类，也是"重启控制端 Deskflow 就能恢复"的真正原因。
+
+### 症状
+
+- 鼠标完全正常
+- 每个字母都变成 Ctrl+字母：`f` → 查找，`s` → 保存
+- `XQueryKeymap` 显示**所有 256 个 keycode 全部抬起**，X 层完全干净
+- `deskflow-unstick`（只发 key-up）**完全无效**
+- 重启 Windows 服务端 Deskflow 立即恢复
+
+### 代码路径
+
+`src/lib/platform/MSWindowsHook.cpp:161-200`
+
+```cpp
+static void keyboardGetState(BYTE keys[], DWORD vkCode, bool kf_up)
+{
+  std::scoped_lock lock(g_keyStateMutex);
+
+  // 只把"当前这个键"置位/清零
+  g_keyState[vkCode] = kf_up ? 0 : 0x80;
+  g_keyState[VK_SHIFT] = g_keyState[VK_LSHIFT] | g_keyState[VK_RSHIFT];
+
+  SHORT key = GetAsyncKeyState(vkCode);
+
+  if (key & 0x80) {
+    // ★ 只有当前键是"按下"时才全量重同步
+    for (int i = 0; i < kVirtualKeyCount; ++i) {
+      key = GetAsyncKeyState(i);
+      g_keyState[i] = (BYTE)((key < 0) ? 0x80u : 0);
+    }
+  }
+  ...
+}
+```
+
+**关键缺陷**：全量重同步只在 `key & 0x80`（当前键按下）时发生。
+按键**抬起**时不做重同步，只把该键自己清零。
+
+### 污染路径
+
+1. 用户按 Ctrl，hook 收到 down → `g_keyState[VK_CONTROL] = 0x80`
+2. 切换电脑 / UAC 提权 / 锁屏 / 远程桌面 / 全屏游戏抢焦点
+3. Ctrl 的 key-up 被吞掉，`keyboardGetState` 从未收到 `kf_up=true`
+4. `g_keyState[VK_CONTROL]` **永久残留 0x80**
+5. `MSWindowsKeyState::pollActiveModifiers()`（`MSWindowsKeyState.cpp:792-816`）
+   读这份影子状态，认为 Ctrl 一直按着
+6. `MSWindowsComputer::onKey()`（`MSWindowsComputer.cpp:1076`）
+   把 `state` 写进 `KeyInfo::m_mask`
+7. 服务端下发的每个按键事件都带 `KeyModifierControl`
+8. 客户端 `ServerProxy::keyDown()`（`ServerProxy.cpp:580-590`）
+   原样转发 mask
+9. 客户端 `KeyState::fakeKeyDown()`（`KeyState.cpp:790+`）
+   调 `m_keyMap.mapKey(..., mask, ...)`，**按 mask 主动按下 Ctrl**
+10. 用户看到的就是"每个字母都变成 Ctrl+字母"
+
+### 为什么 X 层完全干净
+
+Ctrl 是客户端**按 mask 主动注入**的，注入完立刻释放。所以
+`XQueryKeymap` 抓不到残留——只有 XI2 抓包能看到事件本身带
+`effective: 0x4`。
+
+### 为什么 deskflow-unstick 无效
+
+实测确认：**X 会丢弃冗余 key-up**。当 X 认为某键已抬起时，再发
+key-up 不产生任何事件，应用永远收不到 KeyRelease。
+
+```
+旧逻辑（只发 key-up）:  应用收到事件 = []          ❌
+新逻辑（down->up）:     应用收到事件 = [Press, Release]  ✅
+```
+
+### 为什么重启服务端能恢复
+
+重启会重建 `g_keyState`，影子状态归零，mask 恢复正常。
+
+### 修复
+
+**服务端（根治）**：`windows/deskflow-server-unstick.ps1`
+
+用 `SendInput` 注入一对 Ctrl down/up。down 事件会让 hook 调
+`keyboardGetState()`，触发 `GetAsyncKeyState()` 全量重同步，
+影子状态被纠正。
+
+注入一定被处理：`MSWindowsHook.cpp:46` 声明
+`static BOOL g_isPrimary = TRUE;`，全仓库再无任何赋值，
+所以 `if (!g_isPrimary && injected)` 是死代码。
+
+**客户端（缓解）**：`deskflow-unstick --force`
+
+发 down→up 重同步序列，强制应用收到一对完整事件，清掉应用侧
+残留的修饰键状态。默认跳过 Shift（`--force-all` 才包含），
+避免打断正在进行的选区。
+
+**自动触发**：`core/enableEnterCommand=true` + `core/enterCommand`
+
+`Computer::enter()`（`Computer.cpp:132-160`）在
+`enterSecondary()` 之后执行 enter command，所以每次鼠标进入本机
+都会自动重同步一次。
+
+**自动检测**：`deskflow-stuck-watch` 的 `EventModifierWatcher`
+
+被动监听 XI2 事件，连续 3 次"事件带修饰位但 X 层干净"就判定为
+污染并自动缓解。必须被动——主动探测会往用户正在编辑的窗口里
+注入真实的 `f`，而 `XGrabKeyboard` 挡不住 XTest 注入（已实测）。
+
+
+---
+
 ## 相关上游 issue
 
 | Issue | 标题 | 状态 |
