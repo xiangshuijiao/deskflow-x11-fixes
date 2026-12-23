@@ -1,5 +1,31 @@
 # 变更记录
 
+## 2026-12-23（补丁 2）
+
+### 修复：`-Watch` 模式永远无法触发
+
+**现象**：手动跑一次输出 `OK: 修饰键已重同步 (before: (none), after: (none))`，
+即使故障正在发生，`before` 也永远是 `(none)`。
+
+**根因**：脚本用 `GetAsyncKeyState(VK_CONTROL)` 判断"Ctrl 是否卡住"。
+但 `GetAsyncKeyState` 读的是 **Windows 内核的真实键盘状态**，而这个故障
+的根因是 **Deskflow 自己的影子状态**（`g_keyState` / `m_keys`）。
+Ctrl 物理上早就松开了，所以它永远返回 up。
+
+**修复**：`-Watch` 改为**空闲时无条件重同步**。
+
+- 用 `GetLastInputInfo` 判断用户已空闲 `-IdleSeconds` 秒（默认 3）
+- 重同步是幂等的、无副作用的（注入一对 down/up，Deskflow 立刻全量重同步），
+  健康时跑也无害
+- `before` / `after` 仍记录，但只作参考——它们反映内核状态，不是 Deskflow
+  的影子状态
+
+**手动执行仍然有效**：`Invoke-Resync` 注入的 Ctrl down 会触发
+`keyboardGetState()` 里的 `GetAsyncKeyState()` 全量重同步，影子状态被纠正。
+只是"检测"这一步做不到。
+
+---
+
 ## 2026-12-23（补丁）
 
 ### 修复：`deskflow-server-unstick.ps1` 在 Windows PowerShell 5.1 下解析失败
