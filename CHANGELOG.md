@@ -1,5 +1,57 @@
 # 变更记录
 
+## 2026-12-23
+
+### 新增：Windows 服务端修饰键重同步（根治"每个字母都变成 Ctrl+字母"）
+
+- `windows/deskflow-server-unstick.ps1` — 用 `SendInput` 注入 Ctrl down/up，
+  强制 `MSWindowsHook::keyboardGetState()` 触发 `GetAsyncKeyState()` 全量重同步
+- 支持 `-Watch` 常驻监控、`-Force` 跳过检测、`-Quiet` 静默
+- 根因：`keyboardGetState()` 只在按键**按下**时全量重同步，抬起时只清当前键。
+  Ctrl 的 key-up 一旦被吞（切电脑 / UAC / 锁屏 / RDP / 全屏游戏），
+  `g_keyState[VK_CONTROL]` 永久残留 `0x80`，服务端下发的每个按键事件都带
+  `KeyModifierControl`，客户端按 mask 主动按下 Ctrl
+
+### 新增：`deskflow-unstick --force` 重同步模式
+
+- 旧逻辑只发 key-up，实测**完全无效**：X 会丢弃冗余 key-up，
+  应用永远收不到 KeyRelease
+- 新逻辑发 down→up 序列，强制应用收到一对完整事件
+- 默认跳过 Shift（`--force-all` 才包含），避免打断正在进行的选区
+- 实测：旧逻辑应用收到 `[]`，新逻辑收到 `[Press, Release]` 并恢复正常
+
+### 新增：`deskflow-input-doctor` E 类故障检测
+
+- 第五类：X 层完全干净，但注入的按键事件仍带修饰位
+- 用 XI2 抓包（`xinput test-xi2 --root`）读 `effective` 修饰位
+- 退出码 `5`
+- **opt-in**（`--probe-events`）：探测会往焦点窗口注入真实的 `f`，有副作用
+- 注意：`xinput` 在管道下是块缓冲，必须 `stdbuf -oL`
+
+### 新增：`deskflow-stuck-watch` 被动事件修饰位守护
+
+- `EventModifierWatcher` 旁路监听 XI2，零副作用
+- 连续 3 次"事件带修饰位但 X 层干净"→ 自动 `--force` 缓解
+- 必须被动：主动探测会污染用户输入，且 `XGrabKeyboard` 挡不住 XTest 注入（已实测）
+
+### 修复：剪贴板桥接拖死 Deskflow 事件循环
+
+- `bin/deskflow-clipboard-png` 加指数退避（1s → 2s → 4s → 8s → 16s → 30s）
+- 相同错误消息 10 秒内只记一次
+- 原因：Deskflow 的 `XWindowsClipboard` 只有 0.25s 超时
+  （`XWindowsClipboard.cpp:1222`，源码注释 `FIXME -- is this too short?`），
+  桥接无退避重试导致每秒约 20 次失败、五分钟 7311 条日志，
+  反复阻塞 Deskflow 事件循环，XTest 注入的按键因此丢失
+- 本机无物理键盘，所有按键都靠 XTest 注入，事件循环一卡就"打不了字"
+
+### 新增：`core/enterCommand` 自动重同步
+
+- `docs/deskflow.conf.example` 增加 `enableEnterCommand` / `enterCommand`
+- 每次鼠标进入本机自动跑 `deskflow-unstick --force`
+- `Computer::enter()`（`Computer.cpp:132-160`）在 `enterSecondary()` 之后执行
+
+---
+
 ## 2026-12-22
 
 ### 新增：剪贴板 PNG 桥接
