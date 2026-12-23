@@ -18,6 +18,7 @@ leaveSecondary() -> fakeAllKeysUp()，因此能恢复。
 用法
 ----
   deskflow-unstick              释放所有卡住的修饰键
+  deskflow-unstick --force      强制重同步修饰键（X 层干净但应用层卡键时用）
   deskflow-unstick --all        释放当前按下的所有键
   deskflow-unstick --check      只检测不释放（退出码 1 表示存在卡键）
   deskflow-unstick --quiet      静默模式
@@ -35,6 +36,22 @@ MODIFIER_KEYSYMS = (
     "Control_R",
     "Shift_L",
     "Shift_R",
+    "Alt_L",
+    "Alt_R",
+    "Super_L",
+    "Super_R",
+    "Meta_L",
+    "Meta_R",
+    "ISO_Level3_Shift",
+    "ISO_Level5_Shift",
+    "Mode_switch",
+)
+
+# --force 默认只重同步这些键。Shift 被排除：用户可能正在按住 Shift
+# 选文字，强制 down->up 会打断选区。需要时用 --force-all 包含 Shift。
+FORCE_KEYSYMS = (
+    "Control_L",
+    "Control_R",
     "Alt_L",
     "Alt_R",
     "Super_L",
@@ -147,6 +164,9 @@ class X(object):
     def release(self, kc):
         self.xtst.XTestFakeKeyEvent(self.dpy, kc, 0, 0)
 
+    def press(self, kc):
+        self.xtst.XTestFakeKeyEvent(self.dpy, kc, 1, 0)
+
     def sync(self):
         self.x11.XSync(self.dpy, 0)
 
@@ -165,6 +185,23 @@ def main(argv=None):
         "--all", action="store_true", help="释放当前按下的所有键，而不只是修饰键"
     )
     ap.add_argument("--check", action="store_true", help="只检测，不释放")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="强制重同步：对每个修饰键执行 down->up 序列，"
+        "即使 X 认为该键已抬起。用于 X 层干净但应用层仍卡修饰键的情况",
+    )
+    ap.add_argument(
+        "--force-all",
+        action="store_true",
+        help="配合 --force：连 Shift 一起重同步（默认跳过 Shift，避免打断选区）",
+    )
+    ap.add_argument(
+        "--resync-delay",
+        type=float,
+        default=0.08,
+        help="--force 模式下 down 与 up 之间的间隔秒数（默认 0.08）",
+    )
     ap.add_argument("--quiet", action="store_true", help="静默模式")
     ap.add_argument(
         "--tag",
@@ -190,6 +227,51 @@ def main(argv=None):
                 mod_kcs[kc] = keysym
 
         stuck = sorted(kc for kc in before if kc in mod_kcs)
+
+        if args.force:
+            # X 会丢弃冗余 key-up：当 X 认为某键已抬起时，再发 key-up
+            # 不会产生任何事件，应用层因此永远收不到 KeyRelease。
+            # 先发 key-down 再发 key-up，可强制应用层收到一对完整事件，
+            # 从而清掉应用侧残留的修饰键状态。
+            targets = sorted(mod_kcs)
+            if not args.force_all:
+                keep = set()
+                for keysym in FORCE_KEYSYMS:
+                    kc = x.keycode(keysym)
+                    if kc:
+                        keep.add(kc)
+                targets = [kc for kc in targets if kc in keep]
+            if not targets:
+                if not args.quiet:
+                    print("no modifier keycode found", file=sys.stderr)
+                return 2
+            for kc in targets:
+                x.press(kc)
+            x.sync()
+            time.sleep(max(0.01, args.resync_delay))
+            for kc in targets:
+                x.release(kc)
+            x.sync()
+            time.sleep(0.05)
+
+            after = x.keymap()
+            remaining = [kc for kc in targets if kc in after]
+            names = ", ".join(
+                "%s(%d)" % (LABELS.get(mod_kcs[kc], mod_kcs[kc]), kc) for kc in targets
+            )
+            if remaining:
+                msg = "resynced %s, still down: %s" % (
+                    names,
+                    ", ".join(str(k) for k in remaining),
+                )
+                log(tag + "WARN " + msg)
+                if not args.quiet:
+                    print(msg, file=sys.stderr)
+                return 3
+            log(tag + "resynced " + names)
+            if not args.quiet:
+                print("resynced " + names)
+            return 0
 
         if args.check:
             if stuck:
