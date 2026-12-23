@@ -15,6 +15,7 @@ deskflow-input-doctor
 | 2 | 键盘被某程序 grab | 找出并重启该程序（截图工具、录屏、远程桌面） |
 | 3 | 焦点错位 | `deskflow-input-doctor --fix` |
 | 4 | 连不上 X | 检查 `DISPLAY` / `XAUTHORITY` |
+| 5 | 服务端 mask 污染 | Windows 端跑 `deskflow-server-unstick.ps1` |
 
 ### 结论码 3：焦点错位
 
@@ -41,15 +42,80 @@ xdotool key --clearmodifiers F1   # 如果没反应，说明确实被 grab
 
 > 注意：菜单弹出、拖放、GTK 剪贴板操作都会**短暂**持有 grab。doctor 已改为连续重试 3 次，单次失败不算故障。
 
+### 结论码 5：每个字母都变成 Ctrl+字母
+
+**症状**：鼠标完全正常，但 `f` → 查找、`s` → 保存。`deskflow-unstick`
+（只发 key-up）**完全无效**。重启 Windows 服务端 Deskflow 立即恢复。
+
+**先确认 X 层是否干净**：
+
+```bash
+deskflow-unstick --check ; echo "rc=$?"
+# rc=0 说明 X 层完全干净，问题不在 X
+```
+
+**再抓包看事件本身是否带修饰位**：
+
+```bash
+deskflow-input-doctor --probe-events
+```
+
+看 `[E]` 段：
+
+```
+[E] 按键事件修饰位（XI2 抓包）
+  ❌ 注入的裸 'f' 事件带修饰位: Ctrl (mask=0x04)
+```
+
+`mask=0x04` 就是 `ControlMask`。这说明 Ctrl 不是 X 层残留，而是
+**Deskflow 服务端下发的 mask 里带了 Control**，客户端按 mask 主动按下 Ctrl。
+
+> `--probe-events` 会往当前焦点窗口注入一个真实的 `f`，注意先切到
+> 一个无关窗口（比如终端）再跑。
+
+**本机缓解**：
+
+```bash
+deskflow-unstick --force
+```
+
+`--force` 发 down→up 重同步序列，强制应用收到一对完整事件，清掉应用侧
+残留的修饰键状态。默认跳过 Shift（避免打断选区），需要时加 `--force-all`。
+
+**根治**：在 Windows 服务端运行 `windows/deskflow-server-unstick.ps1`。
+
+```powershell
+.\deskflow-server-unstick.ps1          # 立即修复一次
+.\deskflow-server-unstick.ps1 -Watch   # 常驻监控
+```
+
+原理见 [ROOT-CAUSE.md](ROOT-CAUSE.md#故障-5ctrl-卡在-windows-服务端每个字母都变成-ctrl字母)。
+
+**为什么 `deskflow-unstick` 旧逻辑无效**：实测确认 X 会丢弃冗余 key-up。
+X 认为某键已抬起时，再发 key-up 不产生任何事件：
+
+```
+旧逻辑（只发 key-up）:  应用收到事件 = []              ❌
+新逻辑（down→up）:      应用收到事件 = [Press, Release]  ✅
+```
+
 ---
 
 ## Ctrl 卡住
 
 ```bash
-deskflow-unstick              # 释放所有卡住的修饰键
+deskflow-unstick              # 释放所有卡住的修饰键（X 层有残留时用）
+deskflow-unstick --force      # 强制 down→up 重同步（X 层干净但应用层卡键时用）
+deskflow-unstick --force --force-all   # 连 Shift 一起重同步
 deskflow-unstick --all        # 释放当前按下的所有键
 deskflow-unstick --check      # 只检测，rc=1 表示有卡键
 ```
+
+> **两种卡键要分清**：
+> - X 层有残留（`--check` 返回 1）→ 用普通 `deskflow-unstick`
+> - X 层干净但应用层卡键（`--check` 返回 0，但每个字母都变 Ctrl+字母）
+>   → 用 `deskflow-unstick --force`，根治需在 Windows 端跑
+>   `deskflow-server-unstick.ps1`
 
 看门狗会自动处理（按住 ≥10 秒且无鼠标操作）。日志：
 
