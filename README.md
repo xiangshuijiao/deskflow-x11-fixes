@@ -237,6 +237,29 @@ exitCommand=/home/<你的用户名>/.local/bin/deskflow-unstick --quiet --tag ex
 脚本用 `SendInput` 注入 Ctrl down/up，down 事件触发
 `GetAsyncKeyState()` 全量重同步，影子状态被纠正。
 
+> **如果报 `表达式或语句中包含意外的标记`**：说明你拿到的是旧版本文件。
+> 旧版没有 UTF-8 BOM，PowerShell 5.1 会按系统 ANSI 代码页（中文 Windows
+> 是 GBK）解码，中文注释变乱码后破坏语法解析。当前版本已改为
+> **UTF-8 with BOM + CRLF**，请重新下载。
+>
+> 若仍失败，可手动转换编码：
+>
+> ```powershell
+> $p = '.\deskflow-server-unstick.ps1'
+> $t = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
+> [IO.File]::WriteAllText($p, $t, (New-Object Text.UTF8Encoding $true))
+> ```
+
+**执行策略**：若提示"无法加载文件，因为在此系统上禁止运行脚本"：
+
+```powershell
+# 仅对当前会话生效（推荐）
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+# 或直接绕过
+powershell -ExecutionPolicy Bypass -File .\deskflow-server-unstick.ps1
+```
+
 ### 3. Windows 服务端剪贴板上限
 
 **不要设成 100MB 以上。** 上游 issue [#10514](https://github.com/deskflow/deskflow/issues/10514) 报告 1.27.0 在 100MB 限制下，大图会让 Windows 服务端**停止接受连接**（1.26.0 则崩溃 `0xc0000409`）。
