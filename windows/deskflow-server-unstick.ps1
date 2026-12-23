@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     修复 Deskflow Windows 服务端"修饰键卡死"（Ctrl/Shift/Alt/Win 一直处于按下状态）。
 
@@ -14,7 +14,7 @@
       随后 MSWindowsKeyState::pollActiveModifiers() 读这份影子状态，
       认为 Ctrl 一直按着，于是给客户端下发的每个按键事件都带
       KeyModifierControl。客户端 KeyMap::mapKey() 按 mask 主动按下 Ctrl，
-      表现为"每个字母都变成 Ctrl+字母"（f→查找、s→保存）。
+      表现为"每个字母都变成 Ctrl+字母"（f 变查找、s 变保存）。
 
       重启服务端 Deskflow 能恢复，正是因为重建了 g_keyState。
 
@@ -22,13 +22,12 @@
     这两个事件并调用 keyboardGetState()；由于 down 事件会触发
     GetAsyncKeyState() 全量重同步，影子状态被纠正为真实状态。
 
-    注意：Deskflow 在非主控状态下会忽略 LLKHF_INJECTED 事件
-    （MSWindowsHook.cpp: `if (!g_isPrimary && injected) return CallNextHookEx(...)`），
-    所以本脚本必须在"鼠标在本机（Windows）上"时运行，也就是 Deskflow
-    处于主控状态时。脚本会自动检测并提示。
+    注入一定被处理：MSWindowsHook.cpp 第 46 行声明
+    'static BOOL g_isPrimary = TRUE'，全仓库再无任何赋值，所以
+    'if (!g_isPrimary && injected)' 是死代码。
 
 .PARAMETER Force
-    跳过"鼠标是否在本机"的检测，强制执行。
+    保留参数，当前无额外作用（注入总是被处理）。
 
 .PARAMETER Quiet
     不输出任何内容，只用退出码表示结果。
@@ -37,7 +36,7 @@
     常驻模式：每 N 秒检查一次，发现修饰键卡住就自动修复。
 
 .PARAMETER IntervalSeconds
-    --Watch 模式的检查间隔，默认 5 秒。
+    -Watch 模式的检查间隔，默认 5 秒。
 
 .EXAMPLE
     .\deskflow-server-unstick.ps1
@@ -49,6 +48,7 @@
 
 .NOTES
     仓库：https://github.com/xiangshuijiao/deskflow-x11-fixes
+    需要 PowerShell 5.1 或更高版本。
 #>
 
 [CmdletBinding()]
@@ -62,115 +62,130 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------------------
-# P/Invoke
+# P/Invoke + 注入逻辑（全部放在 C# 里，避免 PowerShell 值类型赋值陷阱）
 # ---------------------------------------------------------------------------
 
 if (-not ('DeskflowUnstick.Native' -as [type])) {
     Add-Type -Namespace DeskflowUnstick -Name Native -MemberDefinition @'
-    [StructLayout(LayoutKind.Sequential)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct INPUT {
         public uint type;
         public InputUnion u;
     }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
     public struct InputUnion {
-        [FieldOffset(0)] public MOUSEINPUT mi;
-        [FieldOffset(0)] public KEYBDINPUT ki;
-        [FieldOffset(0)] public HARDWAREINPUT hi;
+        [System.Runtime.InteropServices.FieldOffset(0)] public MOUSEINPUT mi;
+        [System.Runtime.InteropServices.FieldOffset(0)] public KEYBDINPUT ki;
+        [System.Runtime.InteropServices.FieldOffset(0)] public HARDWAREINPUT hi;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct MOUSEINPUT {
         public int dx;
         public int dy;
         public uint mouseData;
         public uint dwFlags;
         public uint time;
-        public IntPtr dwExtraInfo;
+        public System.IntPtr dwExtraInfo;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct KEYBDINPUT {
         public ushort wVk;
         public ushort wScan;
         public uint dwFlags;
         public uint time;
-        public IntPtr dwExtraInfo;
+        public System.IntPtr dwExtraInfo;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     public struct HARDWAREINPUT {
         public uint uMsg;
         public ushort wParamL;
         public ushort wParamH;
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-    [DllImport("user32.dll")]
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
 
-    [DllImport("user32.dll")]
-    public static extern short GetKeyState(int vKey);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern int MapVirtualKey(uint uCode, uint uMapType);
 
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
+    private const uint INPUT_KEYBOARD = 1;
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
 
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetCursorPos(out POINT lpPoint);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT {
-        public int X;
-        public int Y;
+    private static bool IsExtendedKey(int vk) {
+        switch (vk) {
+            case 0xA3:  // VK_RCONTROL
+            case 0xA5:  // VK_RMENU
+            case 0x5B:  // VK_LWIN
+            case 0x5C:  // VK_RWIN
+            case 0x2D:  // VK_INSERT
+            case 0x2E:  // VK_DELETE
+            case 0x24:  // VK_HOME
+            case 0x23:  // VK_END
+            case 0x21:  // VK_PRIOR
+            case 0x22:  // VK_NEXT
+            case 0x90:  // VK_NUMLOCK
+            case 0x2C:  // VK_SNAPSHOT
+            case 0x91:  // VK_SCROLL
+                return true;
+            default:
+                return false;
+        }
     }
 
-    [DllImport("user32.dll")]
-    public static extern IntPtr WindowFromPoint(POINT point);
+    // 注入一次按键事件。返回 true 表示 SendInput 成功。
+    public static bool SendKey(int vk, bool keyUp) {
+        uint flags = 0;
+        if (keyUp) flags |= KEYEVENTF_KEYUP;
+        if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
 
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        INPUT item = new INPUT();
+        item.type = INPUT_KEYBOARD;
+        item.u.ki.wVk = (ushort)vk;
+        item.u.ki.wScan = (ushort)MapVirtualKey((uint)vk, 0);
+        item.u.ki.dwFlags = flags;
+        item.u.ki.time = 0;
+        item.u.ki.dwExtraInfo = System.IntPtr.Zero;
 
-    [DllImport("user32.dll")]
-    public static extern bool GetKeyboardState(byte[] lpKeyState);
+        INPUT[] arr = new INPUT[] { item };
+        uint sent = SendInput(1, arr, System.Runtime.InteropServices.Marshal.SizeOf(typeof(INPUT)));
+        return sent == 1;
+    }
 
-    [DllImport("user32.dll")]
-    public static extern int MapVirtualKey(uint uCode, uint uMapType);
+    // 该虚拟键当前是否物理按下。
+    public static bool IsDown(int vk) {
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
 '@
 }
-
-$Native = [DeskflowUnstick.Native]
 
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
 
-$INPUT_KEYBOARD = 1
-$KEYEVENTF_KEYUP = 0x0002
-$KEYEVENTF_SCANCODE = 0x0008
-$KEYEVENTF_EXTENDEDKEY = 0x0001
-
 # 需要重同步的修饰键（VK 码）
 $ModifierVKs = [ordered]@{
-    'Ctrl'      = 0x11  # VK_CONTROL
-    'LCtrl'     = 0xA2  # VK_LCONTROL
-    'RCtrl'     = 0xA3  # VK_RCONTROL
-    'Shift'     = 0x10  # VK_SHIFT
-    'LShift'    = 0xA0  # VK_LSHIFT
-    'RShift'    = 0xA1  # VK_RSHIFT
-    'Alt'       = 0x12  # VK_MENU
-    'LAlt'      = 0xA4  # VK_LMENU
-    'RAlt'      = 0xA5  # VK_RMENU
-    'LWin'      = 0x5B  # VK_LWIN
-    'RWin'      = 0x5C  # VK_RWIN
+    'Ctrl'   = 0x11  # VK_CONTROL
+    'LCtrl'  = 0xA2  # VK_LCONTROL
+    'RCtrl'  = 0xA3  # VK_RCONTROL
+    'Shift'  = 0x10  # VK_SHIFT
+    'LShift' = 0xA0  # VK_LSHIFT
+    'RShift' = 0xA1  # VK_RSHIFT
+    'Alt'    = 0x12  # VK_MENU
+    'LAlt'   = 0xA4  # VK_LMENU
+    'RAlt'   = 0xA5  # VK_RMENU
+    'LWin'   = 0x5B  # VK_LWIN
+    'RWin'   = 0x5C  # VK_RWIN
 }
 
-# 用于"是否卡住"判定的键（聚合键，避免 L/R 重复计数）
+# 用于"是否卡住"判定的聚合键（避免 L/R 重复计数）
 $ProbeVKs = [ordered]@{
     'Ctrl'  = 0x11
     'Shift' = 0x10
@@ -203,78 +218,26 @@ function Write-Log {
     if (-not $NoConsole -and -not $Quiet) { Write-Host $line }
 }
 
-function Get-ModifierState {
-    <#
-      返回 @{ Ctrl = $true/$false; ... }
-      用 GetAsyncKeyState 的高位判断物理按下状态。
-    #>
-    $state = @{}
-    foreach ($name in $ProbeVKs.Keys) {
-        $vk = $ProbeVKs[$name]
-        $state[$name] = ((($Native::GetAsyncKeyState($vk)) -band 0x8000) -ne 0)
-    }
-    return $state
-}
-
 function Get-StuckModifiers {
-    $state = Get-ModifierState
-    return @($state.Keys | Where-Object { $state[$_] } | Sort-Object)
-}
-
-function Test-DeskflowPrimary {
-    <#
-      源码确认：MSWindowsHook.cpp 第 46 行 `static BOOL g_isPrimary = TRUE;`
-      全仓库再无任何赋值，因此 `if (!g_isPrimary && injected)` 永远为假，
-      注入事件一定会被 Deskflow 的键盘钩子处理。
-      保留此函数只为将来上游修复后能快速适配。
-    #>
-    return $true
-}
-
-function Send-KeyEvent {
-    param(
-        [int]$VirtualKey,
-        [bool]$KeyUp
-    )
-
-    $scan = $Native::MapVirtualKey([uint32]$VirtualKey, 0)
-    $flags = 0
-    if ($KeyUp) { $flags = $flags -bor $KEYEVENTF_KEYUP }
-
-    # 扩展键：Ctrl 右、Alt 右、Win、方向键等
-    $extendedVKs = @(0xA3, 0xA5, 0x5B, 0x5C, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x90, 0x2C, 0x91)
-    if ($extendedVKs -contains $VirtualKey) {
-        $flags = $flags -bor $KEYEVENTF_EXTENDEDKEY
+    $stuck = @()
+    foreach ($name in $ProbeVKs.Keys) {
+        if ([DeskflowUnstick.Native]::IsDown($ProbeVKs[$name])) {
+            $stuck += $name
+        }
     }
-
-    $input = New-Object DeskflowUnstick.Native+INPUT
-    $input.type = $INPUT_KEYBOARD
-    $input.u.ki.wVk = [uint16]$VirtualKey
-    $input.u.ki.wScan = [uint16]$scan
-    $input.u.ki.dwFlags = [uint32]$flags
-    $input.u.ki.time = 0
-    $input.u.ki.dwExtraInfo = [IntPtr]::Zero
-
-    $sent = $Native::SendInput(1, @($input), [System.Runtime.InteropServices.Marshal]::SizeOf($input))
-    return ($sent -eq 1)
+    return @($stuck)
 }
 
 function Invoke-Resync {
-    <#
-      对每个修饰键执行 down -> 短延迟 -> up。
-      down 事件会让 Deskflow 的 keyboardGetState() 触发
-      GetAsyncKeyState() 全量重同步，从而纠正影子状态。
-    #>
-    param([switch]$AllModifiers)
-
-    $targets = if ($AllModifiers) { @($ModifierVKs.Keys) } else { @($ModifierVKs.Keys) }
-
+    # 对每个修饰键执行 down -> 短延迟 -> up。
+    # down 事件会让 Deskflow 的 keyboardGetState() 触发
+    # GetAsyncKeyState() 全量重同步，从而纠正影子状态。
     $ok = $true
-    foreach ($name in $targets) {
+    foreach ($name in $ModifierVKs.Keys) {
         $vk = $ModifierVKs[$name]
-        if (-not (Send-KeyEvent -VirtualKey $vk -KeyUp $false)) { $ok = $false }
+        if (-not [DeskflowUnstick.Native]::SendKey($vk, $false)) { $ok = $false }
         Start-Sleep -Milliseconds 40
-        if (-not (Send-KeyEvent -VirtualKey $vk -KeyUp $true)) { $ok = $false }
+        if (-not [DeskflowUnstick.Native]::SendKey($vk, $true)) { $ok = $false }
         Start-Sleep -Milliseconds 20
     }
     return $ok
@@ -285,15 +248,9 @@ function Invoke-Resync {
 # ---------------------------------------------------------------------------
 
 function Invoke-Once {
-    param([switch]$SkipPrimaryCheck)
-
     $before = Get-StuckModifiers
     $beforeText = if ($before.Count -gt 0) { $before -join ', ' } else { '(none)' }
 
-    if (-not $SkipPrimaryCheck -and -not (Test-DeskflowPrimary)) {
-        Write-Log "SKIP: Deskflow 可能不在主控状态，注入会被忽略。请先把鼠标移到本机再运行，或加 -Force。"
-        return 4
-    }
     if (-not (Invoke-Resync)) {
         Write-Log "FAILED: SendInput 调用失败（可能被 UIPI 拦截，请以管理员身份运行）"
         return 3
@@ -335,5 +292,22 @@ if ($Watch) {
     }
 }
 
-$rc = Invoke-Once -SkipPrimaryCheck:$Force
-exit $rc
+$exitCode = Invoke-Once
+
+# 交互式运行时不要 exit，否则会直接关掉用户的终端窗口。
+# 计划任务 / 管道调用时 stdin 被重定向，此时才设置退出码。
+$interactive = $false
+try {
+    $interactive = -not [Console]::IsInputRedirected
+} catch {
+    $interactive = $false
+}
+
+if ($interactive) {
+    if (-not $Quiet) {
+        Write-Host ""
+        Write-Host ("退出码: {0}" -f $exitCode) -ForegroundColor DarkGray
+    }
+} else {
+    exit $exitCode
+}
