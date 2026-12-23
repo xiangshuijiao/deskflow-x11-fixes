@@ -226,7 +226,19 @@ exitCommand=/home/<你的用户名>/.local/bin/deskflow-unstick --quiet --tag ex
 
 # 常驻监控（建议配合计划任务开机启动）
 .\deskflow-server-unstick.ps1 -Watch
+
+# 自定义空闲阈值（默认 3 秒）
+.\deskflow-server-unstick.ps1 -Watch -IdleSeconds 5
 ```
+
+> **关于 `-Watch` 的检测方式**：不能用 `GetAsyncKeyState` 判断"是否卡住"。
+> 这个故障的根因是 Deskflow 自己的影子状态（`g_keyState` / `m_keys`），
+> 而 `GetAsyncKeyState` 读的是 Windows 内核的真实键盘状态。Ctrl 物理上
+> 早就松开了，所以它永远返回 up，即使故障正在发生也检测不到。
+>
+> 因此 `-Watch` 改为**空闲时无条件重同步**：用 `GetLastInputInfo` 判断
+> 用户已空闲 `-IdleSeconds` 秒（默认 3）就执行一次。重同步是幂等的、
+> 无副作用的，健康时跑也无害。
 
 原理：`MSWindowsHook::keyboardGetState()` 只在按键**按下**时全量重同步
 影子键盘状态，抬起时只清当前键。Ctrl 的 key-up 一旦被吞（切电脑 / UAC /
