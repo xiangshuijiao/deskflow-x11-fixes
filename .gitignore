@@ -3,3 +3,7 @@ __pycache__/
 *.pyo
 .DS_Store
 *.log
+
+# dfguard build output
+*.so
+*.o
