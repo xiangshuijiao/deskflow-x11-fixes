@@ -190,7 +190,8 @@ Ctrl+C，Ctrl-down 和 c-down 来自两条独立消息，中间必然经过一�
 | 真实长按 Ctrl 连打 3 键 | 全部 `state=0x4` ✅ | 全部 `state=0x4` ✅ |
 
 配置：`DFGUARD_GUARD_MODS`（默认 `control`）、`DFGUARD_BATCH_US`
-（默认 100000）、`DFGUARD_DEBUG`、`DFGUARD_LOG`。
+（默认 100000）、`DFGUARD_DEBUG`、`DFGUARD_LOG`。默认只记录真正的拦截，
+日志每天只有几行；`DFGUARD_DEBUG=1` 才记录每次决策。
 
 回滚：`flatpak override --user --unset-env=LD_PRELOAD org.deskflow.deskflow`
 

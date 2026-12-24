@@ -435,7 +435,7 @@ Deskflow 客户端进程，**不需要改动 Windows 服务端**。
 |---|---|---|
 | `DFGUARD_GUARD_MODS` | `control` | `control,shift,mod1,mod4,mod5` 或 `all` |
 | `DFGUARD_BATCH_US` | `100000` | 挂起修饰键的最长等待（µs） |
-| `DFGUARD_DEBUG` | 关 | 设为 `1` 记录每次决策 |
+| `DFGUARD_DEBUG` | 关 | 设为 `1` 记录每次决策（含健康按键）。默认只记录真正的拦截，日志每天只有几行 |
 | `DFGUARD_LOG` | `$HOME/.local/share/dfguard.log` | 日志路径 |
 
 Flatpak 注入：

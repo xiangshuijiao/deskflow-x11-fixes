@@ -141,9 +141,29 @@ static long long now_us(void)
   return (long long)ts.tv_sec * 1000000LL + (long long)(ts.tv_nsec / 1000);
 }
 
+static void dlog_impl(int verbose_only, const char *fmt, va_list ap_in);
+
 static void dlog(const char *fmt, ...)
 {
-  if (!g_debug || g_logfd < 0)
+  va_list ap;
+  va_start(ap, fmt);
+  dlog_impl(0, fmt, ap);
+  va_end(ap);
+}
+
+static void dlog_verbose(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  dlog_impl(1, fmt, ap);
+  va_end(ap);
+}
+
+static void dlog_impl(int verbose_only, const char *fmt, va_list ap_in)
+{
+  if (g_logfd < 0)
+    return;
+  if (verbose_only && !g_debug)
     return;
 
   char buf[512];
@@ -160,7 +180,7 @@ static void dlog(const char *fmt, ...)
     return;
 
   va_list ap;
-  va_start(ap, fmt);
+  va_copy(ap, ap_in);
   int m = vsnprintf(buf + n, sizeof(buf) - (size_t)n - 2, fmt, ap);
   va_end(ap);
   if (m < 0)
@@ -260,7 +280,7 @@ static void init_env(void)
   if (!parse_guard_mods((e = getenv("DFGUARD_GUARD_MODS")) != NULL ? e : "control"))
     parse_guard_mods("control");
 
-  dlog("loaded pid=%d batch=%lldus", (int)getpid(), g_batch_us);
+  dlog_verbose("loaded pid=%d batch=%lldus", (int)getpid(), g_batch_us);
 }
 
 static void init_once(void)
@@ -275,7 +295,7 @@ static void init_once(void)
   g_getmodmap = (getmodmap_fn_t)resolve("XGetModifierMapping", x11_libs);
   g_freemodmap = (freemodmap_fn_t)resolve("XFreeModifiermap", x11_libs);
 
-  dlog("resolved fake=%p nextevent=%p", (void *)g_fake, (void *)g_nextevent);
+  dlog_verbose("resolved fake=%p nextevent=%p", (void *)g_fake, (void *)g_nextevent);
 }
 
 __attribute__((constructor)) static void dfguard_ctor(void)
@@ -345,7 +365,7 @@ static void load_modmap(DDisplay *dpy)
     }
   }
 
-  dlog("modifier keycodes: %d", g_mod_n);
+  dlog_verbose("modifier keycodes: %d", g_mod_n);
 }
 
 static int is_modifier(unsigned int kc)
@@ -368,7 +388,7 @@ static void flush_pending(DDisplay *dpy, const char *why)
   g_pend_kc = 0;
   g_pend_ts = 0;
   g_fake(dpy, kc, 1, 0UL);
-  dlog("emitted held-back modifier 0x%02x (%s)", kc, why);
+  dlog_verbose("emitted held-back modifier 0x%02x (%s)", kc, why);
 }
 
 /* Discard a held-back modifier down.  Called with g_lock held. */
@@ -400,7 +420,7 @@ DBool XTestFakeKeyEvent(DDisplay *dpy, unsigned int keycode, DBool is_press, uns
   {
     g_inject_thread = pthread_self();
     g_inject_thread_set = 1;
-    dlog("injecting thread registered");
+    dlog_verbose("injecting thread registered");
   }
   load_modmap(dpy);
 
@@ -455,7 +475,7 @@ int XNextEvent(DDisplay *dpy, DEvent *event)
     if (!g_nextevent_seen)
     {
       g_nextevent_seen = 1;
-      dlog("XNextEvent intercepted (interposition active)");
+      dlog_verbose("XNextEvent intercepted (interposition active)");
     }
     if (g_inject_thread_set && pthread_equal(pthread_self(), g_inject_thread))
       flush_pending(dpy, "batch end");
