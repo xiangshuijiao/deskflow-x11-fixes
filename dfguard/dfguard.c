@@ -123,10 +123,11 @@ static unsigned char g_guard_mod[8];
 static unsigned int g_pend_kc = 0;
 static long long g_pend_ts = 0;
 
-/* The thread that owns the main event loop.  XWindowsClipboard runs its own
- * XNextEvent loop on a second thread; only the main loop marks a batch end. */
-static pthread_t g_main_thread;
-static int g_main_thread_set = 0;
+/* The thread that injects keys.  XWindowsClipboard runs its own XNextEvent
+ * loop on a second thread but never calls XTestFakeKeyEvent, so only the
+ * injecting thread's XNextEvent marks a batch end. */
+static pthread_t g_inject_thread;
+static int g_inject_thread_set = 0;
 
 static long long g_batch_us = 100000;
 static int g_debug = 0;
@@ -394,6 +395,12 @@ DBool XTestFakeKeyEvent(DDisplay *dpy, unsigned int keycode, DBool is_press, uns
   pthread_mutex_lock(&g_lock);
   if (g_dpy == NULL)
     g_dpy = dpy;
+  if (!g_inject_thread_set)
+  {
+    g_inject_thread = pthread_self();
+    g_inject_thread_set = 1;
+    dlog("injecting thread registered");
+  }
   load_modmap(dpy);
 
   long long t = now_us();
@@ -441,16 +448,10 @@ int XNextEvent(DDisplay *dpy, DEvent *event)
   if (g_nextevent == NULL)
     return 0;
 
-  if (dpy != NULL && dpy == g_dpy)
+  if (dpy != NULL)
   {
     pthread_mutex_lock(&g_lock);
-    if (!g_main_thread_set)
-    {
-      g_main_thread = pthread_self();
-      g_main_thread_set = 1;
-      dlog("main event loop thread registered");
-    }
-    if (pthread_equal(pthread_self(), g_main_thread))
+    if (g_inject_thread_set && pthread_equal(pthread_self(), g_inject_thread))
       flush_pending(dpy, "batch end");
     pthread_mutex_unlock(&g_lock);
   }
