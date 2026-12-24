@@ -128,6 +128,7 @@ static long long g_pend_ts = 0;
  * injecting thread's XNextEvent marks a batch end. */
 static pthread_t g_inject_thread;
 static int g_inject_thread_set = 0;
+static int g_nextevent_seen = 0;
 
 static long long g_batch_us = 100000;
 static int g_debug = 0;
@@ -451,6 +452,11 @@ int XNextEvent(DDisplay *dpy, DEvent *event)
   if (dpy != NULL)
   {
     pthread_mutex_lock(&g_lock);
+    if (!g_nextevent_seen)
+    {
+      g_nextevent_seen = 1;
+      dlog("XNextEvent intercepted (interposition active)");
+    }
     if (g_inject_thread_set && pthread_equal(pthread_self(), g_inject_thread))
       flush_pending(dpy, "batch end");
     pthread_mutex_unlock(&g_lock);
