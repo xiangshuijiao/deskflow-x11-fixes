@@ -15,7 +15,7 @@ deskflow-input-doctor
 | 2 | 键盘被某程序 grab | 找出并重启该程序（截图工具、录屏、远程桌面） |
 | 3 | 焦点错位 | `deskflow-input-doctor --fix` |
 | 4 | 连不上 X | 检查 `DISPLAY` / `XAUTHORITY` |
-| 5 | 服务端 mask 污染 | Windows 端跑 `deskflow-server-unstick.ps1` |
+| 5 | 服务端 mask 污染 | 由 `dfguard` 自动拦截（无需操作） |
 
 ### 结论码 3：焦点错位
 
@@ -82,11 +82,25 @@ deskflow-unstick --force
 `--force` 发 down→up 重同步序列，强制应用收到一对完整事件，清掉应用侧
 残留的修饰键状态。默认跳过 Shift（避免打断选区），需要时加 `--force-all`。
 
-**根治**：在 Windows 服务端运行 `windows/deskflow-server-unstick.ps1`。
+**根治**：`dfguard` 已自动拦截，无需任何操作。
 
-```powershell
-.\deskflow-server-unstick.ps1          # 立即修复一次
-.\deskflow-server-unstick.ps1 -Watch   # 常驻监控
+`dfguard.so` 通过 `LD_PRELOAD` 注入 Deskflow 客户端，拦截
+`XTestFakeKeyEvent` + `XNextEvent`。污染时 `KeyMap::keysForModifierState()`
+会在同一批次内连续注入 `Ctrl-down` + `字母-down`；dfguard 按批次边界识别
+并丢弃这个合成修饰键，字母键干净送达。
+
+确认 dfguard 在工作：
+
+```bash
+flatpak override --user --show org.deskflow.deskflow | grep LD_PRELOAD
+tail -20 ~/.local/share/dfguard.log
+# 期望看到: dropped synthetic modifier 0x25 (before key, batch Nus)
+```
+
+若日志里没有 `loaded`，说明 Deskflow 还没重启或注入失败：
+
+```bash
+~/.local/bin/deskflow-restart
 ```
 
 原理见 [ROOT-CAUSE.md](ROOT-CAUSE.md#故障-5ctrl-卡在-windows-服务端每个字母都变成-ctrl字母)。

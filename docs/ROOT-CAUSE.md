@@ -371,35 +371,119 @@ key-up 不产生任何事件，应用永远收不到 KeyRelease。
 
 重启会重建 `g_keyState`，影子状态归零，mask 恢复正常。
 
-### 修复
+### 修复：dfguard（纯客户端，根治）
 
-**服务端（根治）**：`windows/deskflow-server-unstick.ps1`
+`dfguard/dfguard.c` 编译成 `dfguard.so`，通过 `LD_PRELOAD` 注入
+Deskflow 客户端进程，**不需要改动 Windows 服务端**。
 
-用 `SendInput` 注入一对 Ctrl down/up。down 事件会让 hook 调
-`keyboardGetState()`，触发 `GetAsyncKeyState()` 全量重同步，
-影子状态被纠正。
+#### 拦截点
 
-注入一定被处理：`MSWindowsHook.cpp:46` 声明
-`static BOOL g_isPrimary = TRUE;`，全仓库再无任何赋值，
-所以 `if (!g_isPrimary && injected)` 是死代码。
+| 符号 | 调用点 | 作用 |
+|---|---|---|
+| `XTestFakeKeyEvent` | `XWindowsKeyState::fakeKey()`（`XWindowsKeyState.cpp:265-282`） | 唯一的按键注入点 |
+| `XNextEvent` | `XWindowsEventQueueBuffer::getEvent()`（`XWindowsEventQueueBuffer.cpp:133`） | 两条服务端消息之间的边界 |
 
-**客户端（缓解）**：`deskflow-unstick --force`
+两个符号在 `/app/bin/deskflow-core` 里都是 `U`（PLT 调用），
+可被 `LD_PRELOAD` 拦截（已用 `nm -D` 确认）。
 
-发 down→up 重同步序列，强制应用收到一对完整事件，清掉应用侧
-残留的修饰键状态。默认跳过 Shift（`--force-all` 才包含），
-避免打断正在进行的选区。
+#### 判据：批次边界
 
-**自动触发**：`core/enableEnterCommand=true` + `core/enterCommand`
+污染时 `KeyMap::keysForModifierState()`（`KeyMap.cpp:807-920`）
+为了满足过期的 mask，会在**同一批次**内连续注入
+`Ctrl-down` + `字母-down`。`KeyState::fakeKeys()`
+（`KeyState.cpp:1059-1092`）遍历 keystroke 时**没有任何 sleep**，
+实测批次内间隔只有 **4–12µs**。
 
-`Computer::enter()`（`Computer.cpp:132-160`）在
-`enterSecondary()` 之后执行 enter command，所以每次鼠标进入本机
-都会自动重同步一次。
+而真实的 Ctrl+C，Ctrl-down 和 c-down 来自**两条独立的服务端消息**，
+中间必然经过至少一次 `XNextEvent` 返回。
 
-**自动检测**：`deskflow-stuck-watch` 的 `EventModifierWatcher`
+所以判据是：
 
-被动监听 XI2 事件，连续 3 次"事件带修饰位但 X 层干净"就判定为
-污染并自动缓解。必须被动——主动探测会往用户正在编辑的窗口里
-注入真实的 `f`，而 `XGrabKeyboard` 挡不住 XTest 注入（已实测）。
+> 一个被 guard 的修饰键 down，如果在**下一次 `XNextEvent` 返回之前**
+> 就跟着一个非修饰键 down，它一定是 synthetic 的。
+
+这个判据不依赖时间，因此不会因为网络抖动或系统卡顿而误判。
+
+#### 处理方式
+
+修饰键 down 先**挂起**，不立即注入：
+
+- 同一批次内出现非修饰键 down → **丢弃**挂起的修饰键 down
+  （污染确认，字母键干净）
+- 同一批次内出现该修饰键的 up → **丢弃**这一对
+  （污染确认，且没有多余事件）
+- 批次结束（`XNextEvent` 返回）→ **补发**挂起的修饰键 down
+  （真实的"进入本机时 Ctrl 已经按着"场景仍然正常）
+- 挂起超过 `DFGUARD_BATCH_US`（默认 100ms）→ 补发
+  （安全网，防止修饰键永久丢失）
+
+#### 实测验证
+
+用 `t4.c`（忠实模拟 Deskflow 的批次结构 + 阻塞式 `XNextEvent`）
+在真实 X server 上验证：
+
+| 用例 | 无 guard | 有 guard |
+|---|---|---|
+| 污染：`Ctrl↓ f↓ f↑ Ctrl↑` 同一批次 | `f` 带 `state=0x4` ❌ | `f` 带 `state=0x0` ✅ |
+| 真实 Ctrl+C：`Ctrl↓` → 批次结束 → `c↓ c↑ Ctrl↑` | `c` 带 `state=0x4` ✅ | `c` 带 `state=0x4` ✅ |
+| 污染：`Ctrl↓ Ctrl↑` 同一批次 | 一对多余事件 ❌ | 无事件 ✅ |
+| 真实长按 Ctrl 连打 3 个键 | 全部带 `state=0x4` ✅ | 全部带 `state=0x4` ✅ |
+
+#### 配置
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `DFGUARD_GUARD_MODS` | `control` | `control,shift,mod1,mod4,mod5` 或 `all` |
+| `DFGUARD_BATCH_US` | `100000` | 挂起修饰键的最长等待（µs） |
+| `DFGUARD_DEBUG` | 关 | 设为 `1` 记录每次决策 |
+| `DFGUARD_LOG` | `$HOME/.local/share/dfguard.log` | 日志路径 |
+
+Flatpak 注入：
+
+```bash
+flatpak override --user \
+  --env=LD_PRELOAD=$HOME/.local/lib/dfguard/dfguard.so \
+  --env=DFGUARD_LOG=$HOME/.local/share/dfguard.log \
+  org.deskflow.deskflow
+```
+
+回滚：
+
+```bash
+flatpak override --user --unset-env=LD_PRELOAD org.deskflow.deskflow
+```
+
+#### 为什么不用时间阈值
+
+初版用"修饰键 down 后 3000µs 内出现非修饰键 down"作为判据。
+实测批次内间隔只有 4–12µs，阈值余量很大，但真实 Ctrl+C 的两条
+消息如果因为网络抖动被合并处理，间隔可能小于 3ms，会误判。
+批次边界判据没有这个风险。
+
+#### 兜底层（保留）
+
+dfguard 是主动防御，下面三层仍然保留作为兜底：
+
+**`deskflow-unstick --force`**：发 down→up 重同步序列，强制应用
+收到一对完整事件，清掉应用侧残留的修饰键状态。默认跳过 Shift
+（`--force-all` 才包含），避免打断正在进行的选区。
+
+**`core/enableEnterCommand=true` + `core/enterCommand`**：
+`Computer::enter()`（`Computer.cpp:132-160`）在 `enterSecondary()`
+之后执行 enter command，所以每次鼠标进入本机都会自动重同步一次。
+
+**`deskflow-stuck-watch` 的 `EventModifierWatcher`**：被动监听 XI2
+事件，连续 3 次"事件带修饰位但 X 层干净"就判定为污染并自动缓解。
+必须被动——主动探测会往用户正在编辑的窗口里注入真实的 `f`，而
+`XGrabKeyboard` 挡不住 XTest 注入（已实测）。
+
+#### 已弃用：Windows 服务端脚本
+
+`windows/deskflow-server-unstick.ps1` 用 `SendInput` 注入一对
+Ctrl down/up，靠 down 事件触发 `keyboardGetState()` 全量重同步。
+原理正确（`MSWindowsHook.cpp:46` 的 `g_isPrimary` 恒为 TRUE，
+注入一定被处理），但需要改动 Windows 且依赖计划任务常驻。
+用户已选择纯客户端方案，此脚本仅作参考保留。
 
 
 ---

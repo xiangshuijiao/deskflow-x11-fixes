@@ -1,5 +1,78 @@
 # 变更记录
 
+## 2026-12-24（dfguard：纯客户端根治）
+
+### 新增：`dfguard` —— 不动 Windows 的根治方案
+
+**背景**：用户明确要求"修复方案全部都在本机实现"。上一轮的
+`windows/deskflow-server-unstick.ps1` 需要改动 Windows 并配计划任务，
+不符合要求。
+
+**方案**：`dfguard.so` 通过 `LD_PRELOAD` 注入 Deskflow 客户端进程，
+拦截 `XTestFakeKeyEvent`（唯一按键注入点）和 `XNextEvent`（消息边界）。
+
+**判据：批次边界，不是时间**
+
+污染时 `KeyMap::keysForModifierState()` 为满足过期 mask，会在**同一批次**
+内连续注入 `Ctrl-down` + `字母-down`（`KeyState::fakeKeys()` 无 sleep，
+实测间隔 4–12µs）。真实 Ctrl+C 的 Ctrl-down 和 c-down 来自两条独立消息，
+中间必然经过一次 `XNextEvent` 返回。
+
+> 被 guard 的修饰键 down，若在下一次 `XNextEvent` 返回前就跟着非修饰键
+> down，一定是 synthetic 的。
+
+修饰键 down 先挂起：同批次出现非修饰键 down → 丢弃；同批次出现该修饰键
+up → 丢弃这一对；批次结束 → 补发；挂起超 `DFGUARD_BATCH_US`（默认 100ms）
+→ 补发。
+
+**为什么不用时间阈值**：初版用 3000µs 阈值。实测批次内间隔只有 4–12µs，
+余量很大，但真实 Ctrl+C 的两条消息若因网络抖动被合并处理，间隔可能小于
+3ms，会误判。批次边界判据没有这个风险。
+
+**实测验证**（真实 X server，`t4.c` 模拟 Deskflow 批次结构 + 阻塞式
+`XNextEvent`）：
+
+| 用例 | 无 guard | 有 guard |
+|---|---|---|
+| 污染 `Ctrl↓ f↓ f↑ Ctrl↑` 同批次 | `f` 带 `state=0x4` ❌ | `f` 带 `state=0x0` ✅ |
+| 真实 Ctrl+C（跨批次） | `c` 带 `state=0x4` ✅ | `c` 带 `state=0x4` ✅ |
+| 污染 `Ctrl↓ Ctrl↑` 同批次 | 一对多余事件 ❌ | 无事件 ✅ |
+| 真实长按 Ctrl 连打 3 键 | 全部 `state=0x4` ✅ | 全部 `state=0x4` ✅ |
+
+**实现要点**：
+
+- 只依赖 libc/libdl；Xlib 入口用 `dlsym` 解析，可注入任意 Flatpak runtime
+- `pthread_once` + `pthread_mutex` 保证线程安全（`XInitThreads()` 已调用）
+- `XGetModifierMapping` 构建 keycode → modifier index 表，排除 Lock(Caps)
+  和 Mod2(Num)（toggle 而非 held modifier），失败时用硬编码 fallback
+- `__attribute__((constructor))` 加载时立即写日志，便于确认 preload 生效
+- 两个符号在 `/app/bin/deskflow-core` 里都是 `U`（PLT 调用），已用
+  `nm -D` 确认可拦截
+
+**持久化**：
+
+```bash
+flatpak override --user \
+  --env=LD_PRELOAD=$HOME/.local/lib/dfguard/dfguard.so \
+  --env=DFGUARD_LOG=$HOME/.local/share/dfguard.log \
+  org.deskflow.deskflow
+```
+
+**回滚**：`flatpak override --user --unset-env=LD_PRELOAD org.deskflow.deskflow`
+
+### 变更：Windows 脚本降级为参考
+
+`windows/deskflow-server-unstick.ps1` 原理正确（`MSWindowsHook.cpp:46`
+的 `g_isPrimary` 恒为 TRUE，注入一定被处理），但需要改动 Windows。
+已被 `dfguard` 取代，保留仅作参考。
+
+### 变更：`install.sh` 增加 dfguard 编译与注入
+
+自动 `make -C dfguard install` + `flatpak override --user --env=LD_PRELOAD=...`，
+`--uninstall` 时自动 `--unset-env` 并删除 `~/.local/lib/dfguard`。
+
+---
+
 ## 2026-12-23（补丁 2）
 
 ### 修复：`-Watch` 模式永远无法触发

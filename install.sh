@@ -15,6 +15,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 UNIT_DIR="${HOME}/.config/systemd/user"
 DATA_DIR="${HOME}/.local/share"
+DFGUARD_DIR="${HOME}/.local/lib/dfguard"
+FLATPAK_APP="org.deskflow.deskflow"
 
 DRY_RUN=0
 UNINSTALL=0
@@ -58,6 +60,15 @@ if [ "$UNINSTALL" -eq 1 ]; then
         run rm -f "${BIN_DIR}/${f}"
     done
 
+    say "移除 dfguard 注入"
+    if command -v flatpak >/dev/null 2>&1; then
+        run flatpak override --user --unset-env=LD_PRELOAD "${FLATPAK_APP}" 2>/dev/null || true
+        run flatpak override --user --unset-env=DFGUARD_LOG "${FLATPAK_APP}" 2>/dev/null || true
+        run flatpak override --user --unset-env=DFGUARD_DEBUG "${FLATPAK_APP}" 2>/dev/null || true
+        run flatpak override --user --unset-env=DFGUARD_GUARD_MODS "${FLATPAK_APP}" 2>/dev/null || true
+    fi
+    run rm -rf "${DFGUARD_DIR}"
+
     say "完成（日志保留在 ${DATA_DIR}/deskflow-*）"
     exit 0
 fi
@@ -87,6 +98,35 @@ for f in deskflow-unstick deskflow-stuck-watch deskflow-input-doctor \
     run install -m 755 "${REPO_DIR}/bin/${f}" "${BIN_DIR}/${f}"
     echo "  ${f}"
 done
+
+# ---------------------------------------------------------------- 编译 dfguard
+say "编译 dfguard（纯客户端修饰键守卫）"
+if ! command -v gcc >/dev/null 2>&1; then
+    echo "  跳过: 找不到 gcc。请安装 build-essential 后重跑，或手动执行 make -C dfguard install" >&2
+else
+    run mkdir -p "${DFGUARD_DIR}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "  [dry-run] make -C ${REPO_DIR}/dfguard install"
+    else
+        make -C "${REPO_DIR}/dfguard" install LIBDIR="${DFGUARD_DIR}" 2>&1 | sed 's/^/  /'
+    fi
+fi
+
+# ---------------------------------------------------------------- 注入 dfguard
+say "把 dfguard 注入 Flatpak 版 Deskflow"
+if ! command -v flatpak >/dev/null 2>&1; then
+    echo "  跳过: 没有 flatpak。非 Flatpak 版请自行 export LD_PRELOAD=${DFGUARD_DIR}/dfguard.so" >&2
+elif ! flatpak info "${FLATPAK_APP}" >/dev/null 2>&1; then
+    echo "  跳过: 未安装 ${FLATPAK_APP}" >&2
+else
+    run flatpak override --user \
+        --env=LD_PRELOAD="${DFGUARD_DIR}/dfguard.so" \
+        --env=DFGUARD_LOG="${DATA_DIR}/dfguard.log" \
+        "${FLATPAK_APP}"
+    echo "  LD_PRELOAD=${DFGUARD_DIR}/dfguard.so"
+    echo "  DFGUARD_LOG=${DATA_DIR}/dfguard.log"
+    echo "  重启 Deskflow 后生效"
+fi
 
 # ---------------------------------------------------------------- 安装单元
 say "安装 systemd 用户单元到 ${UNIT_DIR}"
@@ -134,9 +174,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 # ---------------------------------------------------------------- 配置提示
-say "还需要手动完成的三步"
+say "还需要手动完成的两步"
 cat <<EOF
-  1) Deskflow 进入 / 退出钩子（自动重同步 / 释放修饰键）
+  1) Deskflow 进入 / 退出钩子（兜底：重同步 / 释放修饰键）
      在 Deskflow GUI 里：编辑 → 首选项 → 高级
        勾选「启用进入命令」，命令填：
          ${BIN_DIR}/deskflow-unstick --force --quiet --tag enter-hook
@@ -149,12 +189,7 @@ cat <<EOF
        enterCommand=${BIN_DIR}/deskflow-unstick --force --quiet --tag enter-hook
        exitCommand=${BIN_DIR}/deskflow-unstick --quiet --tag exit-hook
 
-  2) Windows 服务端修饰键重同步（根治"每个字母都变成 Ctrl+字母"）
-     把 windows/deskflow-server-unstick.ps1 复制到 Windows，然后：
-       .\deskflow-server-unstick.ps1          # 立即修复一次
-       .\deskflow-server-unstick.ps1 -Watch   # 常驻监控（建议配计划任务）
-
-  3) Windows 服务端剪贴板上限
+  2) 服务端剪贴板上限
      不要设成 100MB 以上（上游 issue #10514：大图会让服务端停止接受连接）。
      建议 16–32MB。
 
@@ -162,6 +197,7 @@ cat <<EOF
      ${BIN_DIR}/deskflow-input-doctor --check ; echo "rc=\$?"   # 期望 rc=0
      ${BIN_DIR}/deskflow-unstick --check      ; echo "rc=\$?"   # 期望 rc=0
      xclip -o -selection clipboard -t TARGETS                    # 图片时应有 image/png
+     tail -f ${DATA_DIR}/dfguard.log                             # dfguard 决策日志
 EOF
 
 say "安装完成"

@@ -107,11 +107,18 @@ systemctl --user is-active deskflow-stuck-watch deskflow-clipboard-png deskflow-
 
 # 剪贴板桥接（先复制一张图，再跑）
 xclip -o -selection clipboard -t TARGETS | grep image/png     # 期望有输出
+
+# dfguard 是否注入成功（重启 Deskflow 后）
+flatpak override --user --show org.deskflow.deskflow | grep LD_PRELOAD
+tail -5 ~/.local/share/dfguard.log                            # 期望有 loaded / resolved
 ```
 
 ---
 
 ## 6. Windows 服务端
+
+**不需要安装任何补丁脚本**——`dfguard` 是纯客户端方案，Windows 端保持
+原版即可。
 
 如果 Windows 端也要重装：
 
@@ -122,6 +129,8 @@ xclip -o -selection clipboard -t TARGETS | grep image/png     # 期望有输出
    - 「限制为」设 **16–32MB**（不要 100MB+）
    - 勾选「不获取前台窗口焦点（仅限 Windows）」
 4. 可选：跑 `windows/deskflow-server-diagnose.ps1 -Action Check` 体检
+
+> `windows/deskflow-server-unstick.ps1` 已弃用，仅作参考保留。
 
 ---
 

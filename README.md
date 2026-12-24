@@ -5,6 +5,10 @@
 >
 > 全部为**外部补丁**，不修改 Deskflow 源码、不重新编译、不替换 Flatpak 包。
 > 升级 Deskflow 后依然有效。
+>
+> **核心修复 `dfguard` 是纯客户端方案**：通过 `LD_PRELOAD` 拦截
+> `XTestFakeKeyEvent`，在客户端就地识别并丢弃服务端下发的合成修饰键，
+> **不需要改动 Windows 服务端**。
 
 ---
 
@@ -24,6 +28,7 @@ cd deskflow-x11-fixes
 ```bash
 ~/.local/bin/deskflow-input-doctor --check ; echo "rc=$?"   # 期望 rc=0
 ~/.local/bin/deskflow-unstick --check      ; echo "rc=$?"   # 期望 rc=0
+tail -f ~/.local/share/dfguard.log                          # dfguard 决策日志
 ```
 
 ---
@@ -153,14 +158,50 @@ X 认为某键已抬起时，再发 key-up 不产生任何事件：
 新逻辑（down→up）:      应用收到事件 = [Press, Release]  ✅
 ```
 
-**修复**：
+**修复：`dfguard`（纯客户端，根治，不动 Windows）**
 
-- **服务端根治**：`windows/deskflow-server-unstick.ps1` 用 `SendInput` 注入
-  Ctrl down/up，down 事件触发 `GetAsyncKeyState()` 全量重同步
-- **客户端缓解**：`deskflow-unstick --force` 发 down→up 序列，强制应用收到
-  一对完整事件
-- **自动触发**：`core/enterCommand` 每次鼠标进入本机自动重同步
-- **自动检测**：看门狗被动监听 XI2，连续 3 次"事件带修饰位但 X 层干净"就自动缓解
+`dfguard.so` 通过 `LD_PRELOAD` 注入 Deskflow 客户端，拦截两个符号：
+
+| 符号 | 调用点 | 作用 |
+|---|---|---|
+| `XTestFakeKeyEvent` | `XWindowsKeyState::fakeKey()` | 唯一的按键注入点 |
+| `XNextEvent` | `XWindowsEventQueueBuffer::getEvent()` | 两条服务端消息之间的边界 |
+
+**判据是批次边界，不是时间**：污染时 `KeyMap::keysForModifierState()`
+为了满足过期 mask，会在**同一批次**内连续注入 `Ctrl-down` + `字母-down`
+（`KeyState::fakeKeys()` 遍历时无 sleep，实测间隔 4–12µs）。而真实的
+Ctrl+C，Ctrl-down 和 c-down 来自两条独立消息，中间必然经过一次
+`XNextEvent` 返回。
+
+所以：**被 guard 的修饰键 down，若在下一次 `XNextEvent` 返回前就跟着
+非修饰键 down，一定是 synthetic 的** → 丢弃它。
+
+修饰键 down 先挂起不注入：同批次出现非修饰键 down → 丢弃；同批次出现
+该修饰键 up → 丢弃这一对；批次结束 → 补发（真实的"进入本机时 Ctrl 已
+按着"仍正常）；挂起超 100ms → 补发（安全网）。
+
+实测（真实 X server，`t4.c` 模拟 Deskflow 批次结构）：
+
+| 用例 | 无 guard | 有 guard |
+|---|---|---|
+| 污染 `Ctrl↓ f↓ f↑ Ctrl↑` 同批次 | `f` 带 `state=0x4` ❌ | `f` 带 `state=0x0` ✅ |
+| 真实 Ctrl+C（跨批次） | `c` 带 `state=0x4` ✅ | `c` 带 `state=0x4` ✅ |
+| 污染 `Ctrl↓ Ctrl↑` 同批次 | 一对多余事件 ❌ | 无事件 ✅ |
+| 真实长按 Ctrl 连打 3 键 | 全部 `state=0x4` ✅ | 全部 `state=0x4` ✅ |
+
+配置：`DFGUARD_GUARD_MODS`（默认 `control`）、`DFGUARD_BATCH_US`
+（默认 100000）、`DFGUARD_DEBUG`、`DFGUARD_LOG`。
+
+回滚：`flatpak override --user --unset-env=LD_PRELOAD org.deskflow.deskflow`
+
+**兜底层（保留）**：
+
+- `deskflow-unstick --force` 发 down→up 序列，强制应用收到一对完整事件
+- `core/enterCommand` 每次鼠标进入本机自动重同步
+- 看门狗被动监听 XI2，连续 3 次"事件带修饰位但 X 层干净"就自动缓解
+
+**已弃用**：`windows/deskflow-server-unstick.ps1`（需改动 Windows，
+用户已选择纯客户端方案，仅作参考保留）
 
 ---
 
@@ -168,6 +209,7 @@ X 认为某键已抬起时，再发 key-up 不产生任何事件：
 
 | 文件 | 作用 |
 |---|---|
+| `dfguard/dfguard.c` | **核心修复**。`LD_PRELOAD` 拦截 `XTestFakeKeyEvent` + `XNextEvent`，按批次边界识别并丢弃服务端下发的合成修饰键。纯客户端，不动 Windows |
 | `bin/deskflow-unstick` | 应急释放卡住的修饰键。`--force` 强制 down→up 重同步（修应用层卡键），`--force-all` 含 Shift，`--all` 释放所有键，`--check` 只检测，`--quiet` 静默，`--tag` 日志前缀 |
 | `bin/deskflow-input-doctor` | 五类故障体检：A 修饰键卡住(rc=1) / B 键盘被 grab(rc=2) / C 焦点错位(rc=3) / E 事件带修饰位(rc=5) / 健康(rc=0)。`--fix` 急救，`--probe-events` 启用 E 类探测（有副作用） |
 | `bin/deskflow-stuck-watch` | 看门狗。修饰键按住 ≥10s 且无鼠标操作 → 自动释放；每 10s 调 doctor 体检，连续 3 次异常 → 自动 `--fix`；被动监听 XI2 检测服务端 mask 污染 |
@@ -175,7 +217,7 @@ X 认为某键已抬起时，再发 key-up 不产生任何事件：
 | `bin/deskflow-restart` | 每日定时重启 Deskflow（清理长期运行累积的错误） |
 | `systemd/*.service` `*.timer` | 上述脚本的用户级 systemd 单元 |
 | `windows/deskflow-server-diagnose.ps1` | Windows 服务端体检 / 开日志 / 导出报告 |
-| `windows/deskflow-server-unstick.ps1` | **Windows 服务端修饰键重同步**（根治“每个字母都变成 Ctrl+字母”）。`-Watch` 常驻监控 |
+| `windows/deskflow-server-unstick.ps1` | **已弃用**。Windows 服务端修饰键重同步，需改动 Windows。已被 `dfguard` 取代，仅作参考保留 |
 | `docs/ROOT-CAUSE.md` | 完整根因分析（含代码行号、上游 issue 编号） |
 | `docs/TROUBLESHOOTING.md` | 故障排查手册（按结论码索引） |
 | `docs/MIGRATION.md` | 换电脑迁移清单 |
