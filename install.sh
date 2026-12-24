@@ -62,10 +62,23 @@ if [ "$UNINSTALL" -eq 1 ]; then
 
     say "移除 dfguard 注入"
     if command -v flatpak >/dev/null 2>&1; then
-        run flatpak override --user --unset-env=LD_PRELOAD "${FLATPAK_APP}" 2>/dev/null || true
-        run flatpak override --user --unset-env=DFGUARD_LOG "${FLATPAK_APP}" 2>/dev/null || true
-        run flatpak override --user --unset-env=DFGUARD_DEBUG "${FLATPAK_APP}" 2>/dev/null || true
-        run flatpak override --user --unset-env=DFGUARD_GUARD_MODS "${FLATPAK_APP}" 2>/dev/null || true
+        for v in LD_PRELOAD DFGUARD_LOG DFGUARD_DEBUG DFGUARD_GUARD_MODS DFGUARD_BATCH_US; do
+            run flatpak override --user --unset-env="$v" "${FLATPAK_APP}" 2>/dev/null || true
+        done
+        # flatpak 的 --unset-env 会留下空的 [Environment] 条目。若 override 里
+        # 只剩我们这几个变量，直接 reset 掉，避免污染用户的 override 文件。
+        if [ "$DRY_RUN" -eq 0 ]; then
+            ov="${HOME}/.local/share/flatpak/overrides/${FLATPAK_APP}"
+            if [ -f "$ov" ]; then
+                leftover=$(grep -vE '^\s*$|^\[|^(LD_PRELOAD|DFGUARD_[A-Z_]+)=$|^unset-environment=(LD_PRELOAD|DFGUARD_[A-Z_]+)(;(LD_PRELOAD|DFGUARD_[A-Z_]+))*;?$' "$ov" || true)
+                if [ -z "$leftover" ]; then
+                    flatpak override --user --reset "${FLATPAK_APP}" 2>/dev/null || true
+                    echo "  override 已完全重置（无其他自定义项）"
+                else
+                    echo "  override 保留了其他自定义项，未重置"
+                fi
+            fi
+        fi
     fi
     run rm -rf "${DFGUARD_DIR}"
 
