@@ -123,6 +123,11 @@ static unsigned char g_guard_mod[8];
 static unsigned int g_pend_kc = 0;
 static long long g_pend_ts = 0;
 
+/* The thread that owns the main event loop.  XWindowsClipboard runs its own
+ * XNextEvent loop on a second thread; only the main loop marks a batch end. */
+static pthread_t g_main_thread;
+static int g_main_thread_set = 0;
+
 static long long g_batch_us = 100000;
 static int g_debug = 0;
 static int g_logfd = -1;
@@ -439,7 +444,14 @@ int XNextEvent(DDisplay *dpy, DEvent *event)
   if (dpy != NULL && dpy == g_dpy)
   {
     pthread_mutex_lock(&g_lock);
-    flush_pending(dpy, "batch end");
+    if (!g_main_thread_set)
+    {
+      g_main_thread = pthread_self();
+      g_main_thread_set = 1;
+      dlog("main event loop thread registered");
+    }
+    if (pthread_equal(pthread_self(), g_main_thread))
+      flush_pending(dpy, "batch end");
     pthread_mutex_unlock(&g_lock);
   }
 
